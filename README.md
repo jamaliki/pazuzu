@@ -69,7 +69,9 @@ specified by Pazuzu; only `pazuzu shell`, which runs in your terminal, keeps
 your interactive settings. Reading the user's file would also run its
 `Match exec` commands on every check: ScaleFT's documented block, for example,
 makes each client wait on an `sft resolve` HTTPS request first, so even a local
-check would wait on the network.
+check would wait on the network. Those clients also set no `ConnectTimeout`:
+OpenSSH applies it to a client's hello with the master, so a master too busy to
+answer in time would look like a failed one. Pazuzu's own deadlines bound them.
 
 ### One Command and Its Recovery Policy
 

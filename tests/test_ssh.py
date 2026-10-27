@@ -608,6 +608,43 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, again.connection_generation)
         self.assertEqual(2, self.read_state()["master_starts"])
 
+    async def test_a_master_slow_to_answer_its_clients_is_kept(self) -> None:
+        # A starved master answered a client's hello late; with a client-side
+        # `ConnectTimeout` that read as a failed session and replaced it.
+        supervisor = self.supervisor(probe_timeout=4.0)
+        try:
+            await supervisor.execute("first")
+            self.update_state(hello_seconds=1.5)
+            second = await supervisor.execute("second")
+            during = await supervisor.connection_attachment()
+            health = await supervisor.health()
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:second\n", second.stdout)
+        self.assertEqual(1, during.generation)
+        self.assertEqual("ok", health["last_probe"])
+        self.assertEqual(1, self.read_state()["master_starts"])
+
+    async def test_only_the_master_bounds_its_connection_attempt(self) -> None:
+        settings = SshSettings(host="test-host", control_path=self.root / "ssh.ctl")
+        transport = OpenSshTransport(settings)
+        settings.control_path.touch()
+        attachment = SshAttachment("test-host", "/usr/bin/ssh", settings.control_path, 1)
+        ran = mock.AsyncMock(return_value=ProcessResult(0, b"", b"", False, False))
+        with mock.patch("pazuzu.transport.run_process", new=ran):
+            await transport.session("true", timeout=1)
+            await transport.control_check()
+        clients = {
+            "session": ran.await_args_list[0].args[0],
+            "check": ran.await_args_list[1].args[0],
+            "rsync": shlex.split(rsync_argv(attachment, ["--", "local/", ":remote/"])[2]),
+        }
+        for name, argv in clients.items():
+            with self.subTest(client=name):
+                self.assertFalse(any(item.startswith("ConnectTimeout") for item in argv))
+        self.assertIn("ConnectTimeout=60", transport._master_argv())
+
     def test_gateway_clients_of_the_master_skip_the_user_configuration(self) -> None:
         settings = SshSettings(host="test-host", control_path=self.root / "ssh.ctl")
         attachment = SshAttachment("test-host", "/usr/bin/ssh", self.root / "ssh.ctl", 1)

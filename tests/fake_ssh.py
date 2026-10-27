@@ -212,6 +212,19 @@ def run_session(command: str) -> int:
     return 0
 
 
+def mux_hello() -> bool:
+    """Wait for the master's hello, giving up at `ConnectTimeout` as OpenSSH does."""
+
+    delay = float(read_state().get("hello_seconds", 0.0))
+    deadline = ssh_option("ConnectTimeout")
+    if deadline is not None and delay > float(deadline):
+        time.sleep(float(deadline))
+        print("muxclient: master hello exchange failed", file=sys.stderr)
+        return False
+    time.sleep(delay)
+    return True
+
+
 def read_user_config(role: str) -> None:
     """Model a user configuration whose `Match exec` makes every reader wait."""
 
@@ -230,10 +243,12 @@ def main() -> int:
     operation = option("-O")
     if option("-F") != "/dev/null":
         read_user_config(operation or ("master" if "-N" in sys.argv else "session"))
-    if operation:
-        return run_control(control_path, operation)
     if "-N" in sys.argv:
         return run_master(control_path)
+    if not mux_hello():
+        return 255
+    if operation:
+        return run_control(control_path, operation)
     return run_session(sys.argv[-1])
 
 

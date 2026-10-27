@@ -15,7 +15,6 @@ _COMMON_SSH_OPTIONS = (
     "ControlMaster=no",
     "ControlPersist=no",
     "ProxyCommand=/usr/bin/false",
-    "ConnectTimeout=5",
     "BatchMode=yes",
 )
 

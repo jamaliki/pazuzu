@@ -31,7 +31,9 @@ SESSION_REFUSED = b"Session open refused by peer"
 # Pazuzu and read none: evaluating the user's file also runs its `Match exec`
 # commands.  ScaleFT's documented block makes each such client first call
 # `sft resolve`, an HTTPS request, so even a local `-O check` waited on the
-# network.
+# network.  The clients also set no `ConnectTimeout`: OpenSSH applies it to a
+# client's hello with the master, so a master too busy to answer in time looked
+# like a failed one.  Pazuzu's own deadlines bound every client instead.
 CLIENT_CONFIG = ("-F", "/dev/null")
 
 
@@ -413,8 +415,6 @@ class OpenSshTransport:
             "ControlPersist=no",
             "-o",
             "ProxyCommand=/usr/bin/false",
-            "-o",
-            "ConnectTimeout=5",
             self.settings.host,
             command,
         ]
@@ -468,8 +468,6 @@ class OpenSshTransport:
             *CLIENT_CONFIG,
             "-S",
             str(self.settings.control_path),
-            "-o",
-            "ConnectTimeout=5",
             "-O",
             operation,
             self.settings.host,
