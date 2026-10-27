@@ -62,6 +62,16 @@ can restart freely; a restarted gateway adopts a surviving master only after a
 real remote session probe. Shells and bridges use separate channels on that same
 master and reconnect without inventing another connection owner.
 
+Only the master reads your SSH configuration, because that is where
+authentication lives. The gateway's own clients of the master (control checks,
+probes, commands, transfers, and bridges) run with `-F /dev/null` and are fully
+specified by Pazuzu; only `pazuzu shell`, which runs in your terminal, keeps
+your interactive settings. Reading the user's file would also run its
+`Match exec` commands on every check: ScaleFT's documented block, for example,
+makes each client wait on an `sft resolve` HTTPS request first, which can take
+over a minute for a macOS background job and would make a healthy master look
+dead.
+
 ### One Command and Its Recovery Policy
 
 ```mermaid
@@ -125,7 +135,8 @@ probe fails or the master stops answering, and replays only when the caller
 declared the operation safe. A probe that is merely slow, or that the server
 refuses for lack of sessions, while the master still answers points at a busy
 remote host rather than a broken connection, so it is counted instead: the
-connection is replaced only after three consecutive such probes.
+connection is replaced only after three consecutive such probes, and never for
+slow probes while a transfer is running.
 Authentication failures leave the local gateway available but pause automatic
 attempts until the user reauthorizes and requests `pazuzu reconnect`.
 
@@ -180,7 +191,11 @@ LEDBAT, a scavenger congestion controller that throttles the shared SSH
 connection to a fraction of a long-distance link. An adopted master keeps the
 policy of the gateway that started it, so after upgrading from a release that
 installed background agents, run `pazuzu service install` again and then
-`pazuzu reconnect --force` once.
+`pazuzu reconnect --force` once. A background job's subprocesses are also
+throttled: an SSH provider's helper (ScaleFT's `sft`, for example) can then take
+over a minute to start, long enough for a new master to time out while
+connecting. Check with `plutil -p ~/Library/LaunchAgents/*pazuzu.gateway.plist`
+after anything else edits the agent.
 
 The default local socket and private ControlMaster live below
 `~/Library/Caches/pazuzu/` on macOS and `~/.cache/pazuzu/` elsewhere. Override
@@ -264,10 +279,13 @@ Login hosts can take tens of seconds to start a session while the connection
 itself is fine. Replacing the master then would drop every bridge and command
 and make the same busy host authenticate a new connection, so a session probe
 gets 30 seconds, a slow one is rechecked after 10 seconds, and a master that
-still answers is replaced only after three consecutive slow probes. A newly
-authenticated master likewise survives a slow first session. `pazuzu status`
-reports `last_probe`, `probe_failures`, and `last_probe_seconds`; tune the
-policy with
+still answers is replaced only after three consecutive slow probes. While a
+transfer runs, slow probes are expected (the probe's channel opens behind the
+upload on the same connection) and never replace a master that still answers;
+OpenSSH's own keepalives still end a connection whose far side stops answering.
+A newly authenticated master likewise survives a slow first session.
+`pazuzu status` reports `last_probe`, `probe_failures`, `last_probe_seconds`,
+and `transfers_active`; tune the policy with
 `pazuzu serve --probe-timeout` and `--probe-failures`. If connection
 maintenance ever stops, the gateway exits so its service manager restarts it
 and the replacement adopts the surviving master.

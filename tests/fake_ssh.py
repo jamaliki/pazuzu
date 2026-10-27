@@ -209,6 +209,15 @@ def run_session(command: str) -> int:
     return 0
 
 
+def read_user_config(role: str) -> None:
+    """Model a user configuration whose `Match exec` makes every reader wait."""
+
+    state = update_state(
+        lambda current: current.setdefault("config_reads", []).append(role)
+    )
+    time.sleep(float(state.get("config_seconds", 0.0)))
+
+
 def main() -> int:
     control = option("-S") or ssh_option("ControlPath")
     if not control:
@@ -216,6 +225,8 @@ def main() -> int:
         return 64
     control_path = Path(control)
     operation = option("-O")
+    if option("-F") != "/dev/null":
+        read_user_config(operation or ("master" if "-N" in sys.argv else "session"))
     if operation:
         return run_control(control_path, operation)
     if "-N" in sys.argv:

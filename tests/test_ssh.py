@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -18,6 +19,13 @@ from pazuzu.errors import CommandTimedOut, ConnectionUnavailable, UncertainExecu
 from pazuzu.lease import SessionBudget, SessionLeasePool
 from pazuzu.process import ProcessResult
 from pazuzu.ssh import OpenSshSupervisor, SshSettings, classify_connection_failure
+from pazuzu.transfer import rsync_argv
+from pazuzu.transport import (
+    OpenSshTransport,
+    SshAttachment,
+    bridge_control_argv,
+    bridge_session_argv,
+)
 
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
@@ -486,6 +494,107 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([1, 1, 2], generations)
         self.assertEqual([1, 2, 0], failures)
         self.assertEqual("connected", (await supervisor.health())["connection"])
+
+    async def test_slow_probes_never_replace_a_live_master_during_a_transfer(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transfer(*_args: object, **_kwargs: object) -> ProcessResult:
+            started.set()
+            await release.wait()
+            return ProcessResult(0, b"", b"", False, False)
+
+        with (
+            self.mocked_master(CommandTimedOut("probe timed out")) as supervisor,
+            mock.patch("pazuzu.supervisor.run_transfer", side_effect=transfer),
+        ):
+            upload = asyncio.create_task(
+                supervisor.transfer(
+                    "rsync", ["--", "local/", ":remote/"], executable="/usr/bin/rsync", timeout=5
+                )
+            )
+            await started.wait()
+            during = [(await supervisor.connection_attachment()).generation for _ in range(5)]
+            health = await supervisor.health()
+            release.set()
+            uploaded = await asyncio.wait_for(upload, 1)
+            after = (await supervisor.connection_attachment()).generation
+
+        self.assertEqual([1] * 5, during)
+        self.assertEqual(5, health["probe_failures"])
+        self.assertEqual(1, health["transfers_active"])
+        self.assertEqual(0, uploaded.exit_code)
+        # Once the transfer ends, the failures that piled up replace the master.
+        self.assertEqual(2, after)
+
+    async def test_a_master_that_stops_answering_during_a_transfer_is_replaced(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transfer(*_args: object, **_kwargs: object) -> ProcessResult:
+            started.set()
+            await release.wait()
+            return ProcessResult(0, b"", b"", False, False)
+
+        # The transfer and the check find the master answering; after the slow
+        # probe it no longer does.
+        answers = [True, True, False, True, True]
+        with (
+            self.mocked_master(
+                CommandTimedOut("probe timed out"), control_check=answers
+            ) as supervisor,
+            mock.patch("pazuzu.supervisor.run_transfer", side_effect=transfer),
+        ):
+            upload = asyncio.create_task(
+                supervisor.transfer(
+                    "rsync", ["--", "local/", ":remote/"], executable="/usr/bin/rsync", timeout=5
+                )
+            )
+            await started.wait()
+            current = await supervisor.connection_attachment()
+            release.set()
+            await asyncio.wait_for(upload, 1)
+
+        self.assertEqual(2, current.generation)
+
+    async def test_a_slow_user_configuration_delays_only_the_master(self) -> None:
+        # ScaleFT's `Match exec "sft resolve ..."` block made every SSH client
+        # that reads the user's configuration wait on an HTTPS request first.
+        self.update_state(config_seconds=1.0)
+        supervisor = self.supervisor(connect_timeout=5.0, probe_timeout=0.5, probe_failures=1)
+        try:
+            first = await supervisor.execute("first")
+            probes = [(await supervisor.health(probe=True))["session_healthy"] for _ in range(3)]
+            attachment = await supervisor.connection_attachment()
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:first\n", first.stdout)
+        self.assertEqual([True] * 3, probes)
+        self.assertEqual(1, attachment.generation)
+        self.assertEqual(1, self.read_state()["master_starts"])
+        self.assertEqual(["master"], self.read_state()["config_reads"])
+
+    def test_gateway_clients_of_the_master_skip_the_user_configuration(self) -> None:
+        settings = SshSettings(host="test-host", control_path=self.root / "ssh.ctl")
+        attachment = SshAttachment("test-host", "/usr/bin/ssh", self.root / "ssh.ctl", 1)
+        clients = {
+            "forward": bridge_control_argv(
+                settings,
+                operation="forward",
+                listen_host="127.0.0.1",
+                listen_port=8000,
+                remote_host="127.0.0.1",
+                remote_port=8000,
+            ),
+            "bridge": bridge_session_argv(settings, remote_port=8000, remote_command=["serve"]),
+            "rsync": shlex.split(
+                rsync_argv(attachment, ["--", "local/", ":remote/"])[2]
+            ),
+        }
+        for name, argv in clients.items():
+            with self.subTest(client=name):
+                self.assertEqual(["/usr/bin/ssh", "-F", "/dev/null"], argv[:3])
+        # Authentication stays in the user's own configuration.
+        self.assertNotIn("-F", OpenSshTransport(settings)._master_argv())
 
     async def test_a_successful_probe_clears_slow_probe_failures(self) -> None:
         ok = ProcessResult(0, b"", b"", False, False)

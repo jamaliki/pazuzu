@@ -34,7 +34,7 @@ class TransferArgumentTests(unittest.TestCase):
         )
 
         self.assertEqual("/custom/scp", argv[0])
-        self.assertEqual(["-S", "/custom/ssh with spaces"], argv[1:3])
+        self.assertEqual(["-S", "/custom/ssh with spaces", "-F", "/dev/null"], argv[1:5])
         self.assertIn("ControlMaster=no", argv)
         self.assertIn("ControlPersist=no", argv)
         self.assertIn("ProxyCommand=/usr/bin/false", argv)
@@ -51,7 +51,7 @@ class TransferArgumentTests(unittest.TestCase):
 
         self.assertEqual(["/custom/rsync", "-e"], argv[:2])
         remote_shell = shlex.split(argv[2])
-        self.assertEqual("/custom/ssh with spaces", remote_shell[0])
+        self.assertEqual(["/custom/ssh with spaces", "-F", "/dev/null"], remote_shell[:3])
         self.assertIn("ProxyCommand=/usr/bin/false", remote_shell)
         self.assertIn("ControlPath=/tmp/pazuzu state/ssh.ctl", remote_shell)
         self.assertEqual(

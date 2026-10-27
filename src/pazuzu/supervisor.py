@@ -104,7 +104,8 @@ class OpenSshSupervisor:
     decisions alone; it is never held across an operation or while waiting for
     a session, so a long transfer delays nothing except work queued behind a
     full budget.  Health probes use a reserved slot, and concurrent callers
-    share one probe instead of each opening another session.
+    share one probe instead of each opening another session.  While a transfer
+    runs, slow probes never replace a master that still answers.
     """
 
     def __init__(self, settings: SshSettings) -> None:
@@ -130,6 +131,7 @@ class OpenSshSupervisor:
         self._probe_failures = 0
         self._last_probe: str | None = None
         self._last_probe_seconds: float | None = None
+        self._transfers = 0
 
     @property
     def maintenance(self) -> asyncio.Task[None] | None:
@@ -241,9 +243,13 @@ class OpenSshSupervisor:
         build = copy_argv if tool == "cp" else rsync_argv
         argv = build(self._attachment(max(1, self._generation)), arguments, executable=executable)
         async with self._operation(timeout) as (generation, remaining):
-            result = await run_transfer(
-                argv, timeout=remaining, output_limit=self.settings.max_output_bytes
-            )
+            self._transfers += 1
+            try:
+                result = await run_transfer(
+                    argv, timeout=remaining, output_limit=self.settings.max_output_bytes
+                )
+            finally:
+                self._transfers -= 1
         if result.exit_code == 255:
             await self._safe_repair_after_command(generation)
         return self._command_result(result, generation)
@@ -280,6 +286,7 @@ class OpenSshSupervisor:
             "max_sessions": self.settings.max_sessions,
             "operations_active": self._slots.active,
             "operations_waiting": self._slots.waiting,
+            "transfers_active": self._transfers,
         }
 
     def _attachment(self, generation: int) -> SshAttachment:
@@ -429,9 +436,12 @@ class OpenSshSupervisor:
         connection, and replacing it would drop every bridge and in-flight
         command and make that same host authenticate a new one.  Such a master
         is replaced only after ``probe_failures`` consecutive failures, which
-        also covers a proxy whose upstream has silently gone.  A master that
-        fails the session any other way, or no longer answers, is replaced at
-        once.
+        also covers a proxy whose upstream has silently gone.  While a transfer
+        runs it is not replaced for slow probes at all: the probe's channel
+        opens behind the upload on the same connection, so it is expected to be
+        slow, and the master's keepalives still end a connection whose far side
+        stops answering.  A master that fails the session any other way, or no
+        longer answers, is replaced at once.
 
         The probe runs outside the repair lock in its own reserved slot, so it
         never waits for, or is mistaken for, ordinary work.  When several
@@ -453,7 +463,7 @@ class OpenSshSupervisor:
                 raise ConnectionUnavailable(self._unavailable_message())
             if (
                 outcome in {"slow", "busy"}
-                and self._probe_failures < self.settings.probe_failures
+                and (self._transfers or self._probe_failures < self.settings.probe_failures)
                 and await self.transport.control_check()
             ):
                 return "degraded"

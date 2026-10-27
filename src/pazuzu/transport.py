@@ -26,6 +26,14 @@ DEFAULT_MAX_SESSIONS = 8
 # The master's reply when the server, or a proxy in front of it, declines to
 # open another channel.  The connection answered, so the master is alive.
 SESSION_REFUSED = b"Session open refused by peer"
+# Only the master reads the user's SSH configuration, because authentication
+# lives there.  The gateway's clients of the master are fully described by
+# Pazuzu and read none: evaluating the user's file also runs its `Match exec`
+# commands.  ScaleFT's documented block makes each such client first call
+# `sft resolve`, an HTTPS request that took from 0.2 s to over a minute under a
+# macOS background job, so a local `-O check` timed out against a healthy
+# master and Pazuzu replaced it under running transfers.
+CLIENT_CONFIG = ("-F", "/dev/null")
 
 
 def _spawn_master(argv: list[str], log_handle: Any) -> subprocess.Popen[bytes]:
@@ -352,6 +360,7 @@ class OpenSshTransport:
 
         argv = [
             self.settings.ssh_binary,
+            *CLIENT_CONFIG,
             "-T",
             "-S",
             str(self.settings.control_path),
@@ -403,6 +412,7 @@ class OpenSshTransport:
     async def _control_command(self, operation: str) -> ProcessResult:
         argv = [
             self.settings.ssh_binary,
+            *CLIENT_CONFIG,
             "-S",
             str(self.settings.control_path),
             "-o",
@@ -493,6 +503,7 @@ def bridge_control_argv(
     )
     return [
         settings.ssh_binary,
+        *CLIENT_CONFIG,
         "-S",
         str(settings.control_path),
         "-o",
@@ -543,6 +554,7 @@ def bridge_session_argv(
     wrapped_command += shlex.join(remote_command)
     return [
         settings.ssh_binary,
+        *CLIENT_CONFIG,
         "-T",
         "-S",
         str(settings.control_path),
@@ -687,6 +699,7 @@ def run_bridge(
 
 
 __all__ = [
+    "CLIENT_CONFIG",
     "DEFAULT_MAX_SESSIONS",
     "SESSION_REFUSED",
     "OpenSshTransport",

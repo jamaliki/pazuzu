@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from .errors import CommandTimedOut, ConnectionUnavailable
 from .process import ProcessResult, run_process
-from .transport import SshAttachment
+from .transport import CLIENT_CONFIG, SshAttachment
 
 _REMOTE_SPEC = re.compile(r"^[^/][^:]*:")
 _COMMON_SSH_OPTIONS = (
@@ -69,7 +69,7 @@ def _remote_arguments(host: str, values: Sequence[str], *, tool: str) -> list[st
 
 
 def _ssh_options(attachment: SshAttachment) -> list[str]:
-    options: list[str] = []
+    options: list[str] = list(CLIENT_CONFIG)
     for value in _COMMON_SSH_OPTIONS:
         options.extend(("-o", value))
     options.extend(("-o", f"ControlPath={attachment.control_path}"))
