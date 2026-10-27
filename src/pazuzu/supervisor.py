@@ -372,14 +372,14 @@ class OpenSshSupervisor:
         return True
 
     async def _ensure_connected(self, *, respect_backoff: bool = True) -> int:
-        if self._state == "connected" and await self.transport.control_check():
+        if self._state == "connected" and await self.transport.master_alive():
             return self._generation
         await self._connect(force=False, respect_backoff=respect_backoff)
         return self._generation
 
     async def _connect(self, *, force: bool, respect_backoff: bool = True) -> None:
         async with self._repair_lock:
-            if not force and self._state == "connected" and await self.transport.control_check():
+            if not force and self._state == "connected" and await self.transport.master_alive():
                 return
             if not force and respect_backoff and time.monotonic() < self._next_attempt:
                 raise ConnectionUnavailable(self._unavailable_message())
@@ -441,7 +441,8 @@ class OpenSshSupervisor:
         opens behind the upload on the same connection, so it is expected to be
         slow, and the master's keepalives still end a connection whose far side
         stops answering.  A master that fails the session any other way, or no
-        longer answers, is replaced at once.
+        longer answers, is replaced at once; a local check that merely runs out
+        of time while the master's process runs is not an answer either way.
 
         The probe runs outside the repair lock in its own reserved slot, so it
         never waits for, or is mistaken for, ordinary work.  When several
@@ -464,7 +465,7 @@ class OpenSshSupervisor:
             if (
                 outcome in {"slow", "busy"}
                 and (self._transfers or self._probe_failures < self.settings.probe_failures)
-                and await self.transport.control_check()
+                and await self.transport.master_alive()
             ):
                 return "degraded"
             if self._state != "connected" and time.monotonic() < self._next_attempt:

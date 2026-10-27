@@ -61,6 +61,9 @@ def run_control(control_path: Path, operation: str) -> int:
     state = read_state()
     pid = state.get("master_pid")
     if operation == "check":
+        if pid is not None and state.get("stalled_check_pid") == pid:
+            # A starved machine: the client takes this long just to ask.
+            time.sleep(float(state.get("check_seconds", 1.0)))
         if not control_path.exists() or not process_alive(pid):
             return 255
         client = socket.socket(socket.AF_UNIX)

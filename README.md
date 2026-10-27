@@ -68,9 +68,8 @@ probes, commands, transfers, and bridges) run with `-F /dev/null` and are fully
 specified by Pazuzu; only `pazuzu shell`, which runs in your terminal, keeps
 your interactive settings. Reading the user's file would also run its
 `Match exec` commands on every check: ScaleFT's documented block, for example,
-makes each client wait on an `sft resolve` HTTPS request first, which can take
-over a minute for a macOS background job and would make a healthy master look
-dead.
+makes each client wait on an `sft resolve` HTTPS request first, so even a local
+check would wait on the network.
 
 ### One Command and Its Recovery Policy
 
@@ -136,7 +135,9 @@ declared the operation safe. A probe that is merely slow, or that the server
 refuses for lack of sessions, while the master still answers points at a busy
 remote host rather than a broken connection, so it is counted instead: the
 connection is replaced only after three consecutive such probes, and never for
-slow probes while a transfer is running.
+slow probes while a transfer is running. A local control check that runs out of
+time is not an answer either way: while the master's process still runs, it is
+kept.
 Authentication failures leave the local gateway available but pause automatic
 attempts until the user reauthorizes and requests `pazuzu reconnect`.
 
@@ -191,11 +192,12 @@ LEDBAT, a scavenger congestion controller that throttles the shared SSH
 connection to a fraction of a long-distance link. An adopted master keeps the
 policy of the gateway that started it, so after upgrading from a release that
 installed background agents, run `pazuzu service install` again and then
-`pazuzu reconnect --force` once. A background job's subprocesses are also
-throttled: an SSH provider's helper (ScaleFT's `sft`, for example) can then take
-over a minute to start, long enough for a new master to time out while
-connecting. Check with `plutil -p ~/Library/LaunchAgents/*pazuzu.gateway.plist`
-after anything else edits the agent.
+`pazuzu reconnect --force` once. A background job's subprocesses also lose the
+CPU to any other work: while other jobs kept a Mac busy, a background
+`ssh -V` took two minutes to print its version, so probes timed out and a new
+master could not finish connecting. Check with
+`plutil -p ~/Library/LaunchAgents/*pazuzu.gateway.plist` after anything else
+edits the agent.
 
 The default local socket and private ControlMaster live below
 `~/Library/Caches/pazuzu/` on macOS and `~/.cache/pazuzu/` elsewhere. Override

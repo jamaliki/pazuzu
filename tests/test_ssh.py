@@ -250,7 +250,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         patches = contextlib.ExitStack()
         patches.enter_context(
             mock.patch.object(
-                supervisor.transport, "control_check", new=mock.AsyncMock(return_value=True)
+                supervisor.transport, "master_alive", new=mock.AsyncMock(return_value=True)
             )
         )
         patches.enter_context(
@@ -431,7 +431,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             mock.patch.object(
-                supervisor.transport, "control_check", new=mock.AsyncMock(return_value=True)
+                supervisor.transport, "master_alive", new=mock.AsyncMock(return_value=True)
             ),
             mock.patch.object(supervisor.transport, "session", side_effect=session),
             mock.patch.object(supervisor.transport, "stop_master", new=mock.AsyncMock()),
@@ -465,17 +465,17 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["true"], order)
 
     @contextlib.contextmanager
-    def mocked_master(self, session, control_check=True):
+    def mocked_master(self, session, alive=True):
         supervisor = self.supervisor()
         supervisor._state = "connected"
         supervisor._generation = 1
         check = (
-            mock.AsyncMock(side_effect=control_check)
-            if isinstance(control_check, list)
-            else mock.AsyncMock(return_value=control_check)
+            mock.AsyncMock(side_effect=alive)
+            if isinstance(alive, list)
+            else mock.AsyncMock(return_value=alive)
         )
         with (
-            mock.patch.object(supervisor.transport, "control_check", new=check),
+            mock.patch.object(supervisor.transport, "master_alive", new=check),
             mock.patch.object(
                 supervisor.transport, "session", new=mock.AsyncMock(side_effect=session)
             ),
@@ -539,7 +539,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         answers = [True, True, False, True, True]
         with (
             self.mocked_master(
-                CommandTimedOut("probe timed out"), control_check=answers
+                CommandTimedOut("probe timed out"), alive=answers
             ) as supervisor,
             mock.patch("pazuzu.supervisor.run_transfer", side_effect=transfer),
         ):
@@ -572,6 +572,41 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, attachment.generation)
         self.assertEqual(1, self.read_state()["master_starts"])
         self.assertEqual(["master"], self.read_state()["config_reads"])
+
+    async def test_a_check_that_runs_out_of_time_keeps_a_running_master(self) -> None:
+        supervisor = self.supervisor(control_timeout=0.2, probe_timeout=0.5)
+        try:
+            await supervisor.execute("first")
+            self.update_state(
+                stalled_check_pid=self.read_state()["master_pid"],
+                slow_probes=1,
+                slow_seconds=1.0,
+            )
+            second = await supervisor.execute("second")
+            during = await supervisor.connection_attachment()
+            health = await supervisor.health()
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:second\n", second.stdout)
+        self.assertEqual(1, during.generation)
+        self.assertEqual(1, health["probe_failures"])
+        self.assertEqual(1, self.read_state()["master_starts"])
+
+    async def test_a_check_that_runs_out_of_time_replaces_an_exited_master(self) -> None:
+        supervisor = self.supervisor(control_timeout=0.2)
+        try:
+            await supervisor.execute("first")
+            master = int(self.read_state()["master_pid"])
+            self.update_state(stalled_check_pid=master)
+            os.kill(master, signal.SIGKILL)
+            again = await supervisor.execute("again")
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:again\n", again.stdout)
+        self.assertEqual(2, again.connection_generation)
+        self.assertEqual(2, self.read_state()["master_starts"])
 
     def test_gateway_clients_of_the_master_skip_the_user_configuration(self) -> None:
         settings = SshSettings(host="test-host", control_path=self.root / "ssh.ctl")
@@ -610,7 +645,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_probe_on_a_master_that_stopped_answering_replaces_it(self) -> None:
         with self.mocked_master(
-            CommandTimedOut("probe timed out"), control_check=[True, False]
+            CommandTimedOut("probe timed out"), alive=[True, False]
         ) as supervisor:
             current = await supervisor.connection_attachment()
 

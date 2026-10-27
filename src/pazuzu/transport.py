@@ -30,9 +30,8 @@ SESSION_REFUSED = b"Session open refused by peer"
 # lives there.  The gateway's clients of the master are fully described by
 # Pazuzu and read none: evaluating the user's file also runs its `Match exec`
 # commands.  ScaleFT's documented block makes each such client first call
-# `sft resolve`, an HTTPS request that took from 0.2 s to over a minute under a
-# macOS background job, so a local `-O check` timed out against a healthy
-# master and Pazuzu replaced it under running transfers.
+# `sft resolve`, an HTTPS request, so even a local `-O check` waited on the
+# network.
 CLIENT_CONFIG = ("-F", "/dev/null")
 
 
@@ -174,6 +173,8 @@ class SshSettings:
     probe_timeout: float = 30.0
     probe_interval: float = 60.0
     probe_failures: int = 3
+    # A local `-O check` that outlasts this is inconclusive, not a failure.
+    control_timeout: float = 5.0
     keepalive_interval: int = 15
     keepalive_count: int = 3
     connection_attempts: int = 2
@@ -189,7 +190,9 @@ class SshSettings:
             raise ValueError("connection_attempts must be between 1 and 5")
         if not 1 <= self.probe_failures <= 10:
             raise ValueError("probe_failures must be between 1 and 10")
-        if min(self.connect_timeout, self.probe_timeout, self.probe_interval) <= 0:
+        if min(
+            self.connect_timeout, self.probe_timeout, self.probe_interval, self.control_timeout
+        ) <= 0:
             raise ValueError("SSH timeouts must be positive")
         if len(os.fsencode(self.control_path)) > 100:
             raise ValueError("control socket path is too long; choose a path below 100 bytes")
@@ -308,10 +311,50 @@ class OpenSshTransport:
     async def control_check(self) -> bool:
         """Check local master-process liveness without opening a connection."""
 
+        return await self._control_answer() is True
+
+    async def master_alive(self) -> bool:
+        """Whether the master answers, or might and its process still runs.
+
+        A starved machine can take longer than any fixed bound just to start
+        `ssh -O check`: a macOS background job's subprocesses waited minutes
+        while other work held the CPU.  Such a check says nothing about the
+        master, and replacing it would cut every transfer and bridge it
+        carries, so it counts as alive while its process runs.  OpenSSH
+        keepalives still end a master whose far side stops answering.
+        """
+
+        answer = await self._control_answer()
+        if answer is None:
+            return self._master_running()
+        return answer
+
+    async def _control_answer(self) -> bool | None:
+        """Ask the master over its socket; ``None`` when the check ran out of time."""
+
         if not self.settings.control_path.exists():
             return False
-        result = await self._control_command("check")
+        try:
+            result = await run_process(
+                self._control_argv("check"),
+                timeout=self.settings.control_timeout,
+                output_limit=4096,
+            )
+        except TimeoutError:
+            return None
+        except OSError:
+            return False
         return result.exit_code == 0
+
+    def _master_running(self) -> bool:
+        if self._master is not None:
+            return self._master.poll() is None
+        pid = _read_master_owner(self.settings.control_path)
+        try:
+            # An adopted master is still the session leader it was started as.
+            return pid is not None and os.getpgid(pid) == pid
+        except OSError:
+            return False
 
     async def probe(self) -> str:
         """Open one real session in the reserved probe slot.
@@ -410,7 +453,17 @@ class OpenSshTransport:
             raise ConnectionUnavailable(self._master_error("SSH master exited"))
 
     async def _control_command(self, operation: str) -> ProcessResult:
-        argv = [
+        try:
+            return await run_process(
+                self._control_argv(operation),
+                timeout=self.settings.control_timeout,
+                output_limit=4096,
+            )
+        except (OSError, TimeoutError):
+            return ProcessResult(255, b"", b"control operation failed", False, False)
+
+    def _control_argv(self, operation: str) -> list[str]:
+        return [
             self.settings.ssh_binary,
             *CLIENT_CONFIG,
             "-S",
@@ -421,10 +474,6 @@ class OpenSshTransport:
             operation,
             self.settings.host,
         ]
-        try:
-            return await run_process(argv, timeout=5.0, output_limit=4096)
-        except (OSError, TimeoutError):
-            return ProcessResult(255, b"", b"control operation failed", False, False)
 
     def _master_argv(self) -> list[str]:
         return [
