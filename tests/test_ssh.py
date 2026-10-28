@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -31,6 +33,9 @@ from pazuzu.transport import (
 MASTER_FAILED = ProcessResult(
     255, b"", b"mux_client_request_session: read from master failed\n", False, False
 )
+# One gateway log line: a UTC timestamp, the event, and JSON-valued fields.
+LOG_LINE = re.compile(r'(\S+\+00:00) pazuzu gateway: (\w+)((?: \w+=(?:"(?:[^"\\]|\\.)*"|[^ "]+))+)')
+LOG_FIELD = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|[^ "]+)')
 
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
@@ -133,8 +138,11 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             os.environ, {"PAZUZU_FAKE_SSH_STATE": str(self.state_path)}
         )
         self.environment.start()
+        self.stderr_patch = mock.patch("sys.stderr", new_callable=io.StringIO)
+        self.stderr = self.stderr_patch.start()
 
     async def asyncTearDown(self) -> None:
+        self.stderr_patch.stop()
         self.environment.stop()
         self.temporary.cleanup()
 
@@ -159,6 +167,23 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
     def read_state(self) -> dict[str, object]:
         return json.loads(self.state_path.read_text())
+
+    def gateway_log(self) -> list[tuple[str, str, dict[str, object]]]:
+        """Parse and clear what the gateway wrote to stderr: (time, event, fields)."""
+
+        entries = []
+        for line in self.stderr.getvalue().splitlines():
+            # Remote text must not reach the log as raw control characters.
+            self.assertTrue(line.isascii() and line.isprintable(), repr(line))
+            match = LOG_LINE.fullmatch(line)
+            self.assertIsNotNone(match, line)
+            at, event, fields = match.groups()
+            entries.append(
+                (at, event, {key: json.loads(value) for key, value in LOG_FIELD.findall(fields)})
+            )
+        self.stderr.seek(0)
+        self.stderr.truncate()
+        return entries
 
     async def test_executes_with_stdin_and_bounds_output(self) -> None:
         supervisor = self.supervisor()
@@ -676,6 +701,86 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(detail["stderr"].endswith(" \ufffd[2Jread from master failed"))
         self.assertEqual("ok", cleared["last_probe"])
         self.assertIsNone(cleared["last_probe_detail"])
+
+    async def test_each_failed_probe_and_replacement_writes_one_log_line(self) -> None:
+        stderr = "debug1: noise\n" + "y" * 400 + " \x1b[2Jread from master failed\r\n\n"
+        supervisor = self.supervisor(max_output_bytes=4096)
+        try:
+            await supervisor.execute("first")
+            started = self.gateway_log()
+            self.update_state(failing_probes=1, probe_stderr=stderr)
+            await supervisor.connection_attachment()
+            detail = (await supervisor.health())["last_probe_detail"]
+        finally:
+            await supervisor.close()
+        (probe_at, probe, probe_fields), (_, replaced, replaced_fields) = self.gateway_log()
+
+        self.assertEqual(["master_replaced"], [event for _, event, _ in started])
+        self.assertEqual("no master to adopt", started[0][2]["reason"])
+        # The probe line is the status detail, made durable.
+        self.assertEqual("probe_failed", probe)
+        self.assertEqual(detail["at"], probe_at)
+        self.assertEqual({key: detail[key] for key in probe_fields}, probe_fields)
+        self.assertEqual({"generation", "seconds", "exit_code", "stderr"}, set(probe_fields))
+        self.assertTrue(probe_fields["stderr"].endswith(" \ufffd[2Jread from master failed"))
+        self.assertEqual("master_replaced", replaced)
+        self.assertEqual(
+            {"generation": 2, "old_generation": 1, "attempts": 1, "reason": "failed probe"},
+            {key: value for key, value in replaced_fields.items() if key != "seconds"},
+        )
+
+    async def test_the_log_says_a_transfer_spent_the_probe_budget(self) -> None:
+        with self.mocked_master([MASTER_FAILED] * 3) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                for _ in range(3):
+                    await supervisor.connection_attachment()
+
+        entries = [(event, fields.get("reason")) for _, event, fields in self.gateway_log()]
+        self.assertEqual(
+            [("probe_failed", None)] * 3
+            + [("master_replaced", "probe budget used up: 3 failed during a transfer")],
+            entries,
+        )
+
+    async def test_the_log_says_why_a_slow_master_was_replaced(self) -> None:
+        with self.mocked_master(CommandTimedOut("probe timed out")) as supervisor:
+            for _ in range(3):
+                await supervisor.connection_attachment()
+
+        # Slow probes have no line of their own; the replacement names them.
+        self.assertEqual(
+            [("master_replaced", "probe budget used up: 3 not ok, the last slow")],
+            [(event, fields["reason"]) for _, event, fields in self.gateway_log()],
+        )
+
+    async def test_a_failed_replacement_logs_its_reason_and_sanitised_error(self) -> None:
+        error = ConnectionUnavailable("SSH master exited: banner\n\x1b[2JPermission denied")
+        with self.mocked_master([]) as supervisor:
+            supervisor.transport.start_master.side_effect = error
+            with self.assertRaises(ConnectionUnavailable):
+                await supervisor.reconnect(force=True)
+
+        [(_, event, fields)] = self.gateway_log()
+        self.assertEqual("master_replace_failed", event)
+        self.assertEqual(
+            {
+                "old_generation": 1,
+                "state": "authentication_required",
+                "attempts": 1,
+                "reason": "forced reconnect",
+                "error": "\ufffd[2JPermission denied",
+            },
+            {key: value for key, value in fields.items() if key != "seconds"},
+        )
+        # The log never feeds the connection state.
+        self.assertEqual(str(error), supervisor._last_error)
+
+    async def test_a_log_that_cannot_be_written_never_breaks_a_replacement(self) -> None:
+        self.stderr.close()
+        with self.mocked_master([MASTER_FAILED]) as supervisor:
+            current = await supervisor.connection_attachment()
+
+        self.assertEqual(2, current.generation)
 
     async def test_a_slow_user_configuration_delays_only_the_master(self) -> None:
         # ScaleFT's `Match exec "sft resolve ..."` block made every SSH client

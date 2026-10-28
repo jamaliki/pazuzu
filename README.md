@@ -295,7 +295,14 @@ only after three failed probes since the last good one.
 and `transfers_active`. After a failed probe, `last_probe_detail` gives its time,
 the connection generation it ran on, its duration, OpenSSH's exit code, and the
 last line of its stderr: untrusted text, at most 300 characters. It stays until a
-probe succeeds, so it still explains a replacement. Tune the policy with
+probe succeeds, so it still explains a replacement. Status forgets it about a
+minute after a replacement, so the gateway also writes one line to its stderr for
+each failed probe (`probe_failed`, with the same detail) and for each master
+replacement (`master_replaced` or `master_replace_failed`, with its reason, such
+as `failed probe`, `probe budget used up`, `master stopped answering`, or
+`forced reconnect`). Each line starts with a UTC timestamp and holds JSON values,
+and remote text appears only as the sanitised last line. The LaunchAgent keeps
+them in `~/Library/Caches/pazuzu/gateway.stderr.log`. Tune the policy with
 `pazuzu serve --probe-timeout` and `--probe-failures`. If connection
 maintenance ever stops, the gateway exits so its service manager restarts it
 and the replacement adopts the surviving master.

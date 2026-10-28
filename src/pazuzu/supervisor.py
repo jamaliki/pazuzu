@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import sys
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -13,7 +15,7 @@ from .errors import CommandTimedOut, ConnectionUnavailable, PazuzuError, Uncerta
 from .lease import SessionLeasePool
 from .process import ProcessResult
 from .transfer import copy_argv, rsync_argv, run_transfer
-from .transport import OpenSshTransport, SshAttachment, SshSettings
+from .transport import OpenSshTransport, SshAttachment, SshSettings, _untrusted_line
 
 AUTH_MARKERS = (
     "authentication failed",
@@ -28,6 +30,20 @@ AUTH_MARKERS = (
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _log(event: str, *, at: str | None = None, **fields: Any) -> None:
+    """Write one line about the connection to stderr, which the LaunchAgent keeps.
+
+    Status shows only the latest probe, so this is the record a post-mortem
+    reads.  Values are JSON, so a line stays ASCII and never splits; callers
+    pass only bounded values, and remote text only as ``_untrusted_line``
+    returns it.  A log that cannot be written never breaks the connection.
+    """
+
+    values = " ".join(f"{key}={json.dumps(value)}" for key, value in fields.items())
+    with contextlib.suppress(OSError, ValueError):
+        print(f"{at or _now()} pazuzu gateway: {event} {values}", file=sys.stderr, flush=True)
 
 
 def _bounded_backoff(failures: int) -> float:
@@ -106,7 +122,8 @@ class OpenSshSupervisor:
     full budget.  Health probes use a reserved slot, and concurrent callers
     share one probe instead of each opening another session.  While a transfer
     runs, slow probes never replace a master that still answers, and failed
-    ones replace it only once they use up the probe budget.
+    ones replace it only once they use up the probe budget.  Each failed
+    probe and each replacement, with its reason, is logged to stderr.
     """
 
     def __init__(self, settings: SshSettings) -> None:
@@ -386,8 +403,14 @@ class OpenSshSupervisor:
 
     async def _connect(self, *, force: bool, respect_backoff: bool = True) -> None:
         async with self._repair_lock:
-            if not force and self._state == "connected" and await self.transport.master_alive():
-                return
+            if force:
+                reason = "forced reconnect"
+            elif self._state == "connected":
+                if await self.transport.master_alive():
+                    return
+                reason = "master stopped answering"
+            else:
+                reason = f"connection {self._state}"
             if not force and respect_backoff and time.monotonic() < self._next_attempt:
                 raise ConnectionUnavailable(self._unavailable_message())
             if not force and self._generation == 0:
@@ -396,11 +419,13 @@ class OpenSshSupervisor:
                     self._generation += 1
                     self._record_connected()
                     return
-            await self._replace_master()
+                reason = "no master to adopt"
+            await self._replace_master(reason)
 
-    async def _replace_master(self) -> None:
+    async def _replace_master(self, reason: str) -> None:
         self._repair_epoch += 1
         self._state = "reconnecting"
+        old_generation, started = self._generation, time.monotonic()
         await self.transport.stop_master()
         errors: list[str] = []
         for attempt in range(self.settings.connection_attempts):
@@ -408,6 +433,14 @@ class OpenSshSupervisor:
                 await self.transport.start_master()
                 self._generation += 1
                 self._record_connected()
+                _log(
+                    "master_replaced",
+                    generation=self._generation,
+                    old_generation=old_generation,
+                    attempts=attempt + 1,
+                    seconds=round(time.monotonic() - started, 3),
+                    reason=reason,
+                )
                 return
             except (ConnectionUnavailable, CommandTimedOut) as exc:
                 errors.append(str(exc))
@@ -418,6 +451,16 @@ class OpenSshSupervisor:
                     await asyncio.sleep(min(2.0, 0.5 * (2**attempt)))
         detail = errors[-1] if errors else "unknown SSH startup failure"
         self._record_failure(detail)
+        _log(
+            "master_replace_failed",
+            old_generation=old_generation,
+            state=self._state,
+            attempts=len(errors),
+            seconds=round(time.monotonic() - started, 3),
+            reason=reason,
+            # The master's log may quote the server, so only its sanitised last line.
+            error=_untrusted_line(detail),
+        )
         raise ConnectionUnavailable(self._unavailable_message())
 
     async def _safe_repair_after_command(self, generation: int) -> bool:
@@ -489,8 +532,21 @@ class OpenSshSupervisor:
                 return "degraded"
             if self._state != "connected" and time.monotonic() < self._next_attempt:
                 raise ConnectionUnavailable(self._unavailable_message())
-            await self._replace_master()
+            await self._replace_master(self._replacement_reason(outcome, bool(tolerated)))
             return "replaced"
+
+    def _replacement_reason(self, outcome: str, tolerated: bool) -> str:
+        """Say why ``_check`` replaces the master, for the log."""
+
+        if self._state != "connected":
+            return f"connection {self._state}"
+        if tolerated:
+            return f"{outcome} probe, and the master stopped answering"
+        if outcome == "failed" and not self._transfers:
+            return "failed probe"
+        if outcome == "failed":
+            return f"probe budget used up: {self._failed_probes} failed during a transfer"
+        return f"probe budget used up: {self._probe_failures} not ok, the last {outcome}"
 
     async def _probe(self) -> str:
         """Probe the current master once, sharing an in-flight probe with concurrent callers."""
@@ -528,6 +584,7 @@ class OpenSshSupervisor:
                     "exit_code": probe.exit_code,
                     "stderr": probe.stderr,
                 }
+                _log("probe_failed", **self._last_probe_detail)
         return probe.outcome
 
     async def _replay_once(self, command: str, stdin: bytes, timeout: float) -> CommandResult:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import os
 import tempfile
@@ -33,6 +34,9 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             os.environ, {"PAZUZU_FAKE_SSH_STATE": str(self.state_path)}
         )
         self.environment.start()
+        # Connection events the gateway logs are not under test here.
+        self.quiet = mock.patch("sys.stderr", new_callable=io.StringIO)
+        self.quiet.start()
         settings = SshSettings(
             host="test-host",
             control_path=self.root / "ssh.ctl",
@@ -52,6 +56,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         self.server.stop_event.set()
         await self.server_task
+        self.quiet.stop()
         self.environment.stop()
         self.temporary.cleanup()
 
