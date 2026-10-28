@@ -27,6 +27,11 @@ from pazuzu.transport import (
     bridge_session_argv,
 )
 
+# A probe that OpenSSH reports as failed, with the master still running.
+MASTER_FAILED = ProcessResult(
+    255, b"", b"mux_client_request_session: read from master failed\n", False, False
+)
+
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
     def test_default_session_budget_leaves_headroom_for_shells(self) -> None:
@@ -484,6 +489,30 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         ):
             yield supervisor
 
+    @contextlib.asynccontextmanager
+    async def transfer_in_flight(self, supervisor: OpenSshSupervisor):
+        """Hold one upload open on the supervisor until the block ends."""
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transfer(*_args: object, **_kwargs: object) -> ProcessResult:
+            started.set()
+            await release.wait()
+            return ProcessResult(0, b"", b"", False, False)
+
+        with mock.patch("pazuzu.supervisor.run_transfer", side_effect=transfer):
+            upload = asyncio.create_task(
+                supervisor.transfer(
+                    "rsync", ["--", "local/", ":remote/"], executable="/usr/bin/rsync", timeout=5
+                )
+            )
+            await started.wait()
+            try:
+                yield
+            finally:
+                release.set()
+                await asyncio.wait_for(upload, 1)
+
     async def test_slow_probes_keep_a_live_master_until_consecutive_failures(self) -> None:
         with self.mocked_master(CommandTimedOut("probe timed out")) as supervisor:
             generations, failures = [], []
@@ -554,6 +583,74 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(upload, 1)
 
         self.assertEqual(2, current.generation)
+
+    async def test_failed_probes_during_a_transfer_spend_the_probe_budget(self) -> None:
+        with self.mocked_master([MASTER_FAILED] * 3) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                status = await supervisor.health(probe=True)
+                generations = [status["generation"]]
+                for _ in range(2):
+                    generations.append((await supervisor.connection_attachment()).generation)
+
+        # Kept, but not reported healthy, until the budget runs out.
+        self.assertEqual([1, 1, 2], generations)
+        self.assertFalse(status["session_healthy"])
+        self.assertEqual(("failed", 1), (status["last_probe"], status["transfers_active"]))
+        self.assertEqual(
+            "mux_client_request_session: read from master failed",
+            status["last_probe_detail"]["stderr"],
+        )
+
+    async def test_a_good_probe_restores_the_failed_probe_budget(self) -> None:
+        ok = ProcessResult(0, b"", b"", False, False)
+        failed = MASTER_FAILED
+        with self.mocked_master([failed, failed, ok, failed, failed]) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                generations = [
+                    (await supervisor.connection_attachment()).generation for _ in range(5)
+                ]
+
+        self.assertEqual([1] * 5, generations)
+
+    async def test_slow_probes_do_not_restore_the_failed_probe_budget(self) -> None:
+        slow = CommandTimedOut("probe timed out")
+        failed = MASTER_FAILED
+        with self.mocked_master([failed, slow, failed, slow, failed]) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                generations = [
+                    (await supervisor.connection_attachment()).generation for _ in range(5)
+                ]
+
+        self.assertEqual([1, 1, 1, 1, 2], generations)
+
+    async def test_a_failed_probe_on_a_master_that_stopped_answering_is_replaced(self) -> None:
+        # The transfer and the attachment find the master answering; after the
+        # failed probe it no longer does.
+        answers = [True, True, False, True, True]
+        with self.mocked_master([MASTER_FAILED], alive=answers) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                current = await supervisor.connection_attachment()
+
+        self.assertEqual(2, current.generation)
+
+    async def test_a_master_kept_through_failed_probes_never_replays_a_command(self) -> None:
+        commands: list[str] = []
+
+        def session(command: str, **_kwargs: object) -> ProcessResult:
+            commands.append(command)
+            return MASTER_FAILED
+
+        with self.mocked_master(session) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                with self.assertRaisesRegex(UncertainExecution, "not replayed"):
+                    await supervisor.execute("sbatch job.sh")
+                with self.assertRaisesRegex(ConnectionUnavailable, "after one replay"):
+                    await supervisor.execute("squeue --me", retry_safe=True)
+
+        self.assertEqual(
+            ["sbatch job.sh", "true", "squeue --me", "true", "squeue --me", "true"], commands
+        )
+        self.assertEqual(2, supervisor._generation)
 
     async def test_a_failed_probe_explains_itself_until_a_probe_succeeds(self) -> None:
         stderr = "debug1: noise\n" + "y" * 400 + " \x1b[2Jread from master failed\r\n\n"

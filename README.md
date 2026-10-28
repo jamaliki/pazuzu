@@ -287,7 +287,10 @@ still answers is replaced only after three consecutive slow probes. While a
 transfer runs, slow probes are expected (the probe's channel opens behind the
 upload on the same connection) and never replace a master that still answers;
 OpenSSH's own keepalives still end a connection whose far side stops answering.
-A newly authenticated master likewise survives a slow first session.
+A newly authenticated master likewise survives a slow first session. A probe
+that fails outright replaces the master at once, unless a transfer is running.
+Transfers are never replayed, so a master that still answers is then replaced
+only after three failed probes since the last good one.
 `pazuzu status` reports `last_probe`, `probe_failures`, `last_probe_seconds`,
 and `transfers_active`. After a failed probe, `last_probe_detail` gives its time,
 the connection generation it ran on, its duration, OpenSSH's exit code, and the

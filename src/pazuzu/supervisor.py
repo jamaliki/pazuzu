@@ -105,7 +105,8 @@ class OpenSshSupervisor:
     a session, so a long transfer delays nothing except work queued behind a
     full budget.  Health probes use a reserved slot, and concurrent callers
     share one probe instead of each opening another session.  While a transfer
-    runs, slow probes never replace a master that still answers.
+    runs, slow probes never replace a master that still answers, and failed
+    ones replace it only once they use up the probe budget.
     """
 
     def __init__(self, settings: SshSettings) -> None:
@@ -129,6 +130,8 @@ class OpenSshSupervisor:
         self._failures = 0
         self._next_attempt = 0.0
         self._probe_failures = 0
+        # Probes since the last good one that failed, rather than ran slow.
+        self._failed_probes = 0
         self._last_probe: str | None = None
         self._last_probe_seconds: float | None = None
         self._last_probe_detail: dict[str, Any] | None = None
@@ -444,9 +447,13 @@ class OpenSshSupervisor:
         runs it is not replaced for slow probes at all: the probe's channel
         opens behind the upload on the same connection, so it is expected to be
         slow, and the master's keepalives still end a connection whose far side
-        stops answering.  A master that fails the session any other way, or no
-        longer answers, is replaced at once; a local check that merely runs out
-        of time while the master's process runs is not an answer either way.
+        stops answering.  A master that no longer answers is replaced at once,
+        and so is one that fails the session any other way unless a transfer
+        runs.  A transfer is never replayed, so while one runs a failed probe
+        counts against the same ``probe_failures`` budget instead: on a starved
+        machine a probe has failed although its channel opened and closed
+        normally.  A local check that merely runs out of time while the
+        master's process runs is not an answer either way.
 
         The probe runs outside the repair lock in its own reserved slot, so it
         never waits for, or is mistaken for, ordinary work.  When several
@@ -466,11 +473,19 @@ class OpenSshSupervisor:
                 if self._state == "connected":
                     return "replaced"
                 raise ConnectionUnavailable(self._unavailable_message())
-            if (
-                outcome in {"slow", "busy"}
-                and (self._transfers or self._probe_failures < self.settings.probe_failures)
-                and await self.transport.master_alive()
-            ):
+            if outcome == "failed":
+                # Only a real probe of the connected master; ``failed`` is also
+                # what a check assumes when no master is connected.
+                tolerated = (
+                    self._state == "connected"
+                    and self._transfers
+                    and self._failed_probes < self.settings.probe_failures
+                )
+            else:
+                tolerated = (
+                    self._transfers or self._probe_failures < self.settings.probe_failures
+                )
+            if tolerated and await self.transport.master_alive():
                 return "degraded"
             if self._state != "connected" and time.monotonic() < self._next_attempt:
                 raise ConnectionUnavailable(self._unavailable_message())
@@ -497,11 +512,13 @@ class OpenSshSupervisor:
             self._last_probe_seconds = round(time.monotonic() - started, 3)
             if probe.outcome == "ok":
                 self._probe_failures = 0
+                self._failed_probes = 0
                 self._last_probe_detail = None
                 self._last_success_at = _now()
             else:
                 self._probe_failures += 1
             if probe.outcome == "failed":
+                self._failed_probes += 1
                 # Kept until a probe succeeds, past the replacement it may
                 # cause, so status can still say why the master was replaced.
                 self._last_probe_detail = {
@@ -530,6 +547,7 @@ class OpenSshSupervisor:
         self._failures = 0
         self._next_attempt = 0.0
         self._probe_failures = 0
+        self._failed_probes = 0
         self._last_probe = None
 
     def _record_failure(self, detail: str) -> None:
