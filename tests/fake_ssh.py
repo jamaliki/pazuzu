@@ -144,6 +144,13 @@ def run_session(command: str) -> int:
         # A busy login host: the session opens, but only after a long delay.
         update_state(lambda current: current.update(slow_probes=int(current["slow_probes"]) - 1))
         time.sleep(float(state.get("slow_seconds", 1.0)))
+    if command == "true" and int(state.get("failing_probes", 0)) > 0:
+        # A probe that OpenSSH reports as failed while the master stays up.
+        update_state(
+            lambda current: current.update(failing_probes=int(current["failing_probes"]) - 1)
+        )
+        sys.stderr.write(str(state.get("probe_stderr", "")))
+        return int(state.get("probe_exit", 255))
     update_state(
         lambda current: current.setdefault("events", []).append(
             ["session", command, bool(state.get("healthy", False))]

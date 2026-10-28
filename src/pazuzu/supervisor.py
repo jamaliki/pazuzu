@@ -131,6 +131,7 @@ class OpenSshSupervisor:
         self._probe_failures = 0
         self._last_probe: str | None = None
         self._last_probe_seconds: float | None = None
+        self._last_probe_detail: dict[str, Any] | None = None
         self._transfers = 0
 
     @property
@@ -282,6 +283,9 @@ class OpenSshSupervisor:
             "last_probe": self._last_probe,
             "probe_failures": self._probe_failures,
             "last_probe_seconds": self._last_probe_seconds,
+            "last_probe_detail": (
+                dict(self._last_probe_detail) if self._last_probe_detail else None
+            ),
             "retry_in_seconds": round(retry_in, 1),
             "max_sessions": self.settings.max_sessions,
             "operations_active": self._slots.active,
@@ -486,17 +490,28 @@ class OpenSshSupervisor:
 
     async def _run_probe(self, epoch: int) -> str:
         started = time.monotonic()
-        outcome = await self.transport.probe()
+        probe = await self.transport.probe()
         # A probe that overlapped a repair says nothing about the new master.
         if epoch == self._repair_epoch:
-            self._last_probe = outcome
+            self._last_probe = probe.outcome
             self._last_probe_seconds = round(time.monotonic() - started, 3)
-            if outcome == "ok":
+            if probe.outcome == "ok":
                 self._probe_failures = 0
+                self._last_probe_detail = None
                 self._last_success_at = _now()
             else:
                 self._probe_failures += 1
-        return outcome
+            if probe.outcome == "failed":
+                # Kept until a probe succeeds, past the replacement it may
+                # cause, so status can still say why the master was replaced.
+                self._last_probe_detail = {
+                    "at": _now(),
+                    "generation": self._generation,
+                    "seconds": self._last_probe_seconds,
+                    "exit_code": probe.exit_code,
+                    "stderr": probe.stderr,
+                }
+        return probe.outcome
 
     async def _replay_once(self, command: str, stdin: bytes, timeout: float) -> CommandResult:
         replay, generation = await self._run_session(command, stdin, timeout)

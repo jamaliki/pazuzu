@@ -555,6 +555,31 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(2, current.generation)
 
+    async def test_a_failed_probe_explains_itself_until_a_probe_succeeds(self) -> None:
+        stderr = "debug1: noise\n" + "y" * 400 + " \x1b[2Jread from master failed\r\n\n"
+        supervisor = self.supervisor(max_output_bytes=4096)
+        try:
+            await supervisor.execute("first")
+            self.update_state(failing_probes=1, probe_stderr=stderr)
+            replaced = await supervisor.connection_attachment()
+            after = await supervisor.health()
+            cleared = await supervisor.health(probe=True)
+        finally:
+            await supervisor.close()
+
+        detail = after["last_probe_detail"]
+        self.assertEqual(2, replaced.generation)
+        # The detail outlives the replacement it caused and names the old master.
+        self.assertEqual((1, 255), (detail["generation"], detail["exit_code"]))
+        self.assertIsNotNone(detail["at"])
+        self.assertIsNotNone(detail["seconds"])
+        # Only the last line, bounded, with its control characters neutralised.
+        self.assertEqual(300, len(detail["stderr"]))
+        self.assertTrue(detail["stderr"].startswith("...yyy"))
+        self.assertTrue(detail["stderr"].endswith(" \ufffd[2Jread from master failed"))
+        self.assertEqual("ok", cleared["last_probe"])
+        self.assertIsNone(cleared["last_probe_detail"])
+
     async def test_a_slow_user_configuration_delays_only_the_master(self) -> None:
         # ScaleFT's `Match exec "sft resolve ..."` block made every SSH client
         # that reads the user's configuration wait on an HTTPS request first.

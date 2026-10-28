@@ -289,7 +289,10 @@ upload on the same connection) and never replace a master that still answers;
 OpenSSH's own keepalives still end a connection whose far side stops answering.
 A newly authenticated master likewise survives a slow first session.
 `pazuzu status` reports `last_probe`, `probe_failures`, `last_probe_seconds`,
-and `transfers_active`; tune the policy with
+and `transfers_active`. After a failed probe, `last_probe_detail` gives its time,
+the connection generation it ran on, its duration, OpenSSH's exit code, and the
+last line of its stderr: untrusted text, at most 300 characters. It stays until a
+probe succeeds, so it still explains a replacement. Tune the policy with
 `pazuzu serve --probe-timeout` and `--probe-failures`. If connection
 maintenance ever stops, the gateway exits so its service manager restarts it
 and the replacement adopts the surviving master.

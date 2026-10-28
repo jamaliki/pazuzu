@@ -35,6 +35,32 @@ SESSION_REFUSED = b"Session open refused by peer"
 # client's hello with the master, so a master too busy to answer in time looked
 # like a failed one.  Pazuzu's own deadlines bound every client instead.
 CLIENT_CONFIG = ("-F", "/dev/null")
+# How much of a failed probe's stderr is kept for `pazuzu status`.
+PROBE_DETAIL_CHARS = 300
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """One probe's outcome; a ``failed`` probe also keeps OpenSSH's account of it.
+
+    ``stderr`` is the last non-empty line, bounded and stripped of control
+    characters.  The local client, the master, and the remote shell all write
+    to it, so it is untrusted text to report, never to act on.
+    """
+
+    outcome: str
+    exit_code: int | None = None
+    stderr: str | None = None
+
+
+def _untrusted_line(text: str) -> str:
+    """Return the last non-empty line, printable and bounded, for reporting only."""
+
+    line = next((item.strip() for item in reversed(text.splitlines()) if item.strip()), "")
+    line = "".join(char if char.isprintable() else "\ufffd" for char in line)
+    if len(line) > PROBE_DETAIL_CHARS:
+        line = "..." + line[-(PROBE_DETAIL_CHARS - 3) :]
+    return line
 
 
 def _spawn_master(argv: list[str], log_handle: Any) -> subprocess.Popen[bytes]:
@@ -358,34 +384,37 @@ class OpenSshTransport:
         except OSError:
             return False
 
-    async def probe(self) -> str:
+    async def probe(self) -> ProbeResult:
         """Open one real session in the reserved probe slot.
 
-        Returns ``ok``; ``slow`` when no session opened within the probe
+        The outcome is ``ok``; ``slow`` when no session opened within the probe
         timeout; ``busy`` when the server answered but refused another channel;
-        or ``failed``.  Slow and busy are ambiguous: a busy login host and a
-        proxy whose upstream has gone both look like this, so callers decide
-        how many to tolerate.
+        or ``failed``, which also carries OpenSSH's exit code and last stderr
+        line.  Slow and busy are ambiguous: a busy login host and a proxy whose
+        upstream has gone both look like this, so callers decide how many to
+        tolerate.
         """
 
         timeout = self.settings.probe_timeout
         try:
             lease = await self.budget.probes().acquire_async(timeout=timeout)
         except TimeoutError:
-            return "slow"
+            return ProbeResult("slow")
         try:
             result = await self.session("true", timeout=timeout)
         except CommandTimedOut:
-            return "slow"
-        except ConnectionUnavailable:
-            return "failed"
+            return ProbeResult("slow")
+        except ConnectionUnavailable as exc:
+            return ProbeResult("failed", stderr=_untrusted_line(str(exc)))
         finally:
             lease.release()
         if result.exit_code == 0:
-            return "ok"
+            return ProbeResult("ok")
         if result.exit_code == 255 and SESSION_REFUSED in result.stderr:
-            return "busy"
-        return "failed"
+            return ProbeResult("busy")
+        return ProbeResult(
+            "failed", result.exit_code, _untrusted_line(result.stderr.decode(errors="replace"))
+        )
 
     async def _probe_until_settled(self) -> str:
         """Probe a master that answers locally, tolerating a busy remote host."""
@@ -393,7 +422,7 @@ class OpenSshTransport:
         outcome = "failed"
         for _ in range(self.settings.probe_failures):
             self._raise_if_master_exited()
-            outcome = await self.probe()
+            outcome = (await self.probe()).outcome
             if outcome not in {"slow", "busy"}:
                 break
         return outcome
@@ -750,6 +779,7 @@ __all__ = [
     "DEFAULT_MAX_SESSIONS",
     "SESSION_REFUSED",
     "OpenSshTransport",
+    "ProbeResult",
     "ShellAttachment",
     "SshAttachment",
     "SshSettings",
