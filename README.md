@@ -62,6 +62,17 @@ can restart freely; a restarted gateway adopts a surviving master only after a
 real remote session probe. Shells and bridges use separate channels on that same
 master and reconnect without inventing another connection owner.
 
+Only the master reads your SSH configuration, because that is where
+authentication lives. The gateway's own clients of the master (control checks,
+probes, commands, transfers, and bridges) run with `-F /dev/null` and are fully
+specified by Pazuzu; only `pazuzu shell`, which runs in your terminal, keeps
+your interactive settings. Reading the user's file would also run its
+`Match exec` commands on every check: ScaleFT's documented block, for example,
+makes each client wait on an `sft resolve` HTTPS request first, so even a local
+check would wait on the network. Those clients also set no `ConnectTimeout`:
+OpenSSH applies it to a client's hello with the master, so a master too busy to
+answer in time would look like a failed one. Pazuzu's own deadlines bound them.
+
 ### One Command and Its Recovery Policy
 
 ```mermaid
@@ -125,7 +136,10 @@ probe fails or the master stops answering, and replays only when the caller
 declared the operation safe. A probe that is merely slow, or that the server
 refuses for lack of sessions, while the master still answers points at a busy
 remote host rather than a broken connection, so it is counted instead: the
-connection is replaced only after three consecutive such probes.
+connection is replaced only after three consecutive such probes, and never for
+slow probes while a transfer is running. A local control check that runs out of
+time is not an answer either way: while the master's process still runs, it is
+kept.
 Authentication failures leave the local gateway available but pause automatic
 attempts until the user reauthorizes and requests `pazuzu reconnect`.
 
@@ -180,7 +194,12 @@ LEDBAT, a scavenger congestion controller that throttles the shared SSH
 connection to a fraction of a long-distance link. An adopted master keeps the
 policy of the gateway that started it, so after upgrading from a release that
 installed background agents, run `pazuzu service install` again and then
-`pazuzu reconnect --force` once.
+`pazuzu reconnect --force` once. A background job's subprocesses also lose the
+CPU to any other work: while other jobs kept a Mac busy, a background
+`ssh -V` took two minutes to print its version, so probes timed out and a new
+master could not finish connecting. Check with
+`plutil -p ~/Library/LaunchAgents/*pazuzu.gateway.plist` after anything else
+edits the agent.
 
 The default local socket and private ControlMaster live below
 `~/Library/Caches/pazuzu/` on macOS and `~/.cache/pazuzu/` elsewhere. Override
@@ -259,15 +278,34 @@ OpenSSH probes the encrypted connection every 15 seconds, Pazuzu opens a real
 session once a minute, and a failed connection is retried with bounded backoff
 up to one minute. `pazuzu status --probe` distinguishes `connected`,
 `reconnecting`, `offline`, and `authentication_required`.
+If the SSH provider reports that sign-in is required or a browser sign-in is
+still pending when startup fails, Pazuzu waits for an explicit `pazuzu reconnect`.
+Set `pazuzu serve --connect-timeout` to give the initial sign-in more time.
 
 Login hosts can take tens of seconds to start a session while the connection
 itself is fine. Replacing the master then would drop every bridge and command
 and make the same busy host authenticate a new connection, so a session probe
 gets 30 seconds, a slow one is rechecked after 10 seconds, and a master that
-still answers is replaced only after three consecutive slow probes. A newly
-authenticated master likewise survives a slow first session. `pazuzu status`
-reports `last_probe`, `probe_failures`, and `last_probe_seconds`; tune the
-policy with
+still answers is replaced only after three consecutive slow probes. While a
+transfer runs, slow probes are expected (the probe's channel opens behind the
+upload on the same connection) and never replace a master that still answers;
+OpenSSH's own keepalives still end a connection whose far side stops answering.
+A newly authenticated master likewise survives a slow first session. A probe
+that fails outright replaces the master at once, unless a transfer is running.
+Transfers are never replayed, so a master that still answers is then replaced
+only after three failed probes since the last good one.
+`pazuzu status` reports `last_probe`, `probe_failures`, `last_probe_seconds`,
+and `transfers_active`. After a failed probe, `last_probe_detail` gives its time,
+the connection generation it ran on, its duration, OpenSSH's exit code, and the
+last line of its stderr: untrusted text, at most 300 characters. It stays until a
+probe succeeds, so it still explains a replacement. Status forgets it about a
+minute after a replacement, so the gateway also writes one line to its stderr for
+each failed probe (`probe_failed`, with the same detail) and for each master
+replacement (`master_replaced` or `master_replace_failed`, with its reason, such
+as `failed probe`, `probe budget used up`, `master stopped answering`, or
+`forced reconnect`). Each line starts with a UTC timestamp and holds JSON values,
+and remote text appears only as the sanitised last line. The LaunchAgent keeps
+them in `~/Library/Caches/pazuzu/gateway.stderr.log`. Tune the policy with
 `pazuzu serve --probe-timeout` and `--probe-failures`. If connection
 maintenance ever stops, the gateway exits so its service manager restarts it
 and the replacement adopts the surviving master.

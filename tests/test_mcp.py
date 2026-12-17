@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import sys
@@ -29,6 +30,9 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             os.environ, {"PAZUZU_FAKE_SSH_STATE": str(self.root / "state.json")}
         )
         self.environment.start()
+        # Connection events the gateway logs are not under test here.
+        self.quiet = mock.patch("sys.stderr", new_callable=io.StringIO)
+        self.quiet.start()
         supervisor = OpenSshSupervisor(
             SshSettings(
                 host="test-host",
@@ -49,6 +53,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         self.gateway.stop_event.set()
         await self.gateway_task
+        self.quiet.stop()
         self.environment.stop()
         self.temporary.cleanup()
 

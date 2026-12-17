@@ -61,6 +61,9 @@ def run_control(control_path: Path, operation: str) -> int:
     state = read_state()
     pid = state.get("master_pid")
     if operation == "check":
+        if pid is not None and state.get("stalled_check_pid") == pid:
+            # A starved machine: the client takes this long just to ask.
+            time.sleep(float(state.get("check_seconds", 1.0)))
         if not control_path.exists() or not process_alive(pid):
             return 255
         client = socket.socket(socket.AF_UNIX)
@@ -141,6 +144,13 @@ def run_session(command: str) -> int:
         # A busy login host: the session opens, but only after a long delay.
         update_state(lambda current: current.update(slow_probes=int(current["slow_probes"]) - 1))
         time.sleep(float(state.get("slow_seconds", 1.0)))
+    if command == "true" and int(state.get("failing_probes", 0)) > 0:
+        # A probe that OpenSSH reports as failed while the master stays up.
+        update_state(
+            lambda current: current.update(failing_probes=int(current["failing_probes"]) - 1)
+        )
+        sys.stderr.write(str(state.get("probe_stderr", "")))
+        return int(state.get("probe_exit", 255))
     update_state(
         lambda current: current.setdefault("events", []).append(
             ["session", command, bool(state.get("healthy", False))]
@@ -209,6 +219,28 @@ def run_session(command: str) -> int:
     return 0
 
 
+def mux_hello() -> bool:
+    """Wait for the master's hello, giving up at `ConnectTimeout` as OpenSSH does."""
+
+    delay = float(read_state().get("hello_seconds", 0.0))
+    deadline = ssh_option("ConnectTimeout")
+    if deadline is not None and delay > float(deadline):
+        time.sleep(float(deadline))
+        print("muxclient: master hello exchange failed", file=sys.stderr)
+        return False
+    time.sleep(delay)
+    return True
+
+
+def read_user_config(role: str) -> None:
+    """Model a user configuration whose `Match exec` makes every reader wait."""
+
+    state = update_state(
+        lambda current: current.setdefault("config_reads", []).append(role)
+    )
+    time.sleep(float(state.get("config_seconds", 0.0)))
+
+
 def main() -> int:
     control = option("-S") or ssh_option("ControlPath")
     if not control:
@@ -216,10 +248,14 @@ def main() -> int:
         return 64
     control_path = Path(control)
     operation = option("-O")
-    if operation:
-        return run_control(control_path, operation)
+    if option("-F") != "/dev/null":
+        read_user_config(operation or ("master" if "-N" in sys.argv else "session"))
     if "-N" in sys.argv:
         return run_master(control_path)
+    if not mux_hello():
+        return 255
+    if operation:
+        return run_control(control_path, operation)
     return run_session(sys.argv[-1])
 
 

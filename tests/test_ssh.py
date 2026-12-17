@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -18,6 +21,21 @@ from pazuzu.errors import CommandTimedOut, ConnectionUnavailable, UncertainExecu
 from pazuzu.lease import SessionBudget, SessionLeasePool
 from pazuzu.process import ProcessResult
 from pazuzu.ssh import OpenSshSupervisor, SshSettings, classify_connection_failure
+from pazuzu.transfer import rsync_argv
+from pazuzu.transport import (
+    OpenSshTransport,
+    SshAttachment,
+    bridge_control_argv,
+    bridge_session_argv,
+)
+
+# A probe that OpenSSH reports as failed, with the master still running.
+MASTER_FAILED = ProcessResult(
+    255, b"", b"mux_client_request_session: read from master failed\n", False, False
+)
+# One gateway log line: a UTC timestamp, the event, and JSON-valued fields.
+LOG_LINE = re.compile(r'(\S+\+00:00) pazuzu gateway: (\w+)((?: \w+=(?:"(?:[^"\\]|\\.)*"|[^ "]+))+)')
+LOG_FIELD = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|[^ "]+)')
 
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
@@ -105,11 +123,13 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 child.kill()
                 child.wait()
 
-    def test_browser_authorization_wait_is_authentication_required(self) -> None:
-        self.assertEqual(
-            "authentication_required",
-            classify_connection_failure("Waiting on browser..."),
-        )
+    def test_scaleft_login_waits_are_authentication_required(self) -> None:
+        for message in ("Waiting on browser...", "Waiting on existing Login process..."):
+            with self.subTest(message=message):
+                self.assertEqual(
+                    "authentication_required",
+                    classify_connection_failure(f"{message}\nConnection timed out during banner exchange"),
+                )
 
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -120,8 +140,11 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             os.environ, {"PAZUZU_FAKE_SSH_STATE": str(self.state_path)}
         )
         self.environment.start()
+        self.stderr_patch = mock.patch("sys.stderr", new_callable=io.StringIO)
+        self.stderr = self.stderr_patch.start()
 
     async def asyncTearDown(self) -> None:
+        self.stderr_patch.stop()
         self.environment.stop()
         self.temporary.cleanup()
 
@@ -146,6 +169,23 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
     def read_state(self) -> dict[str, object]:
         return json.loads(self.state_path.read_text())
+
+    def gateway_log(self) -> list[tuple[str, str, dict[str, object]]]:
+        """Parse and clear what the gateway wrote to stderr: (time, event, fields)."""
+
+        entries = []
+        for line in self.stderr.getvalue().splitlines():
+            # Remote text must not reach the log as raw control characters.
+            self.assertTrue(line.isascii() and line.isprintable(), repr(line))
+            match = LOG_LINE.fullmatch(line)
+            self.assertIsNotNone(match, line)
+            at, event, fields = match.groups()
+            entries.append(
+                (at, event, {key: json.loads(value) for key, value in LOG_FIELD.findall(fields)})
+            )
+        self.stderr.seek(0)
+        self.stderr.truncate()
+        return entries
 
     async def test_executes_with_stdin_and_bounds_output(self) -> None:
         supervisor = self.supervisor()
@@ -242,7 +282,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         patches = contextlib.ExitStack()
         patches.enter_context(
             mock.patch.object(
-                supervisor.transport, "control_check", new=mock.AsyncMock(return_value=True)
+                supervisor.transport, "master_alive", new=mock.AsyncMock(return_value=True)
             )
         )
         patches.enter_context(
@@ -423,7 +463,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             mock.patch.object(
-                supervisor.transport, "control_check", new=mock.AsyncMock(return_value=True)
+                supervisor.transport, "master_alive", new=mock.AsyncMock(return_value=True)
             ),
             mock.patch.object(supervisor.transport, "session", side_effect=session),
             mock.patch.object(supervisor.transport, "stop_master", new=mock.AsyncMock()),
@@ -457,17 +497,17 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["true"], order)
 
     @contextlib.contextmanager
-    def mocked_master(self, session, control_check=True):
+    def mocked_master(self, session, alive=True):
         supervisor = self.supervisor()
         supervisor._state = "connected"
         supervisor._generation = 1
         check = (
-            mock.AsyncMock(side_effect=control_check)
-            if isinstance(control_check, list)
-            else mock.AsyncMock(return_value=control_check)
+            mock.AsyncMock(side_effect=alive)
+            if isinstance(alive, list)
+            else mock.AsyncMock(return_value=alive)
         )
         with (
-            mock.patch.object(supervisor.transport, "control_check", new=check),
+            mock.patch.object(supervisor.transport, "master_alive", new=check),
             mock.patch.object(
                 supervisor.transport, "session", new=mock.AsyncMock(side_effect=session)
             ),
@@ -475,6 +515,30 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(supervisor.transport, "start_master", new=mock.AsyncMock()),
         ):
             yield supervisor
+
+    @contextlib.asynccontextmanager
+    async def transfer_in_flight(self, supervisor: OpenSshSupervisor):
+        """Hold one upload open on the supervisor until the block ends."""
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transfer(*_args: object, **_kwargs: object) -> ProcessResult:
+            started.set()
+            await release.wait()
+            return ProcessResult(0, b"", b"", False, False)
+
+        with mock.patch("pazuzu.supervisor.run_transfer", side_effect=transfer):
+            upload = asyncio.create_task(
+                supervisor.transfer(
+                    "rsync", ["--", "local/", ":remote/"], executable="/usr/bin/rsync", timeout=5
+                )
+            )
+            await started.wait()
+            try:
+                yield
+            finally:
+                release.set()
+                await asyncio.wait_for(upload, 1)
 
     async def test_slow_probes_keep_a_live_master_until_consecutive_failures(self) -> None:
         with self.mocked_master(CommandTimedOut("probe timed out")) as supervisor:
@@ -486,6 +550,352 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([1, 1, 2], generations)
         self.assertEqual([1, 2, 0], failures)
         self.assertEqual("connected", (await supervisor.health())["connection"])
+
+    async def test_slow_probes_never_replace_a_live_master_during_a_transfer(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transfer(*_args: object, **_kwargs: object) -> ProcessResult:
+            started.set()
+            await release.wait()
+            return ProcessResult(0, b"", b"", False, False)
+
+        with (
+            self.mocked_master(CommandTimedOut("probe timed out")) as supervisor,
+            mock.patch("pazuzu.supervisor.run_transfer", side_effect=transfer),
+        ):
+            upload = asyncio.create_task(
+                supervisor.transfer(
+                    "rsync", ["--", "local/", ":remote/"], executable="/usr/bin/rsync", timeout=5
+                )
+            )
+            await started.wait()
+            during = [(await supervisor.connection_attachment()).generation for _ in range(5)]
+            health = await supervisor.health()
+            release.set()
+            uploaded = await asyncio.wait_for(upload, 1)
+            after = (await supervisor.connection_attachment()).generation
+
+        self.assertEqual([1] * 5, during)
+        self.assertEqual(5, health["probe_failures"])
+        self.assertEqual(1, health["transfers_active"])
+        self.assertEqual(0, uploaded.exit_code)
+        # Once the transfer ends, the failures that piled up replace the master.
+        self.assertEqual(2, after)
+
+    async def test_a_master_that_stops_answering_during_a_transfer_is_replaced(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transfer(*_args: object, **_kwargs: object) -> ProcessResult:
+            started.set()
+            await release.wait()
+            return ProcessResult(0, b"", b"", False, False)
+
+        # The transfer and the check find the master answering; after the slow
+        # probe it no longer does.
+        answers = [True, True, False, True, True]
+        with (
+            self.mocked_master(
+                CommandTimedOut("probe timed out"), alive=answers
+            ) as supervisor,
+            mock.patch("pazuzu.supervisor.run_transfer", side_effect=transfer),
+        ):
+            upload = asyncio.create_task(
+                supervisor.transfer(
+                    "rsync", ["--", "local/", ":remote/"], executable="/usr/bin/rsync", timeout=5
+                )
+            )
+            await started.wait()
+            current = await supervisor.connection_attachment()
+            release.set()
+            await asyncio.wait_for(upload, 1)
+
+        self.assertEqual(2, current.generation)
+
+    async def test_failed_probes_during_a_transfer_spend_the_probe_budget(self) -> None:
+        with self.mocked_master([MASTER_FAILED] * 3) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                status = await supervisor.health(probe=True)
+                generations = [status["generation"]]
+                for _ in range(2):
+                    generations.append((await supervisor.connection_attachment()).generation)
+
+        # Kept, but not reported healthy, until the budget runs out.
+        self.assertEqual([1, 1, 2], generations)
+        self.assertFalse(status["session_healthy"])
+        self.assertEqual(("failed", 1), (status["last_probe"], status["transfers_active"]))
+        self.assertEqual(
+            "mux_client_request_session: read from master failed",
+            status["last_probe_detail"]["stderr"],
+        )
+
+    async def test_a_good_probe_restores_the_failed_probe_budget(self) -> None:
+        ok = ProcessResult(0, b"", b"", False, False)
+        failed = MASTER_FAILED
+        with self.mocked_master([failed, failed, ok, failed, failed]) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                generations = [
+                    (await supervisor.connection_attachment()).generation for _ in range(5)
+                ]
+
+        self.assertEqual([1] * 5, generations)
+
+    async def test_slow_probes_do_not_restore_the_failed_probe_budget(self) -> None:
+        slow = CommandTimedOut("probe timed out")
+        failed = MASTER_FAILED
+        with self.mocked_master([failed, slow, failed, slow, failed]) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                generations = [
+                    (await supervisor.connection_attachment()).generation for _ in range(5)
+                ]
+
+        self.assertEqual([1, 1, 1, 1, 2], generations)
+
+    async def test_a_failed_probe_on_a_master_that_stopped_answering_is_replaced(self) -> None:
+        # The transfer and the attachment find the master answering; after the
+        # failed probe it no longer does.
+        answers = [True, True, False, True, True]
+        with self.mocked_master([MASTER_FAILED], alive=answers) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                current = await supervisor.connection_attachment()
+
+        self.assertEqual(2, current.generation)
+
+    async def test_a_master_kept_through_failed_probes_never_replays_a_command(self) -> None:
+        commands: list[str] = []
+
+        def session(command: str, **_kwargs: object) -> ProcessResult:
+            commands.append(command)
+            return MASTER_FAILED
+
+        with self.mocked_master(session) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                with self.assertRaisesRegex(UncertainExecution, "not replayed"):
+                    await supervisor.execute("sbatch job.sh")
+                with self.assertRaisesRegex(ConnectionUnavailable, "after one replay"):
+                    await supervisor.execute("squeue --me", retry_safe=True)
+
+        self.assertEqual(
+            ["sbatch job.sh", "true", "squeue --me", "true", "squeue --me", "true"], commands
+        )
+        self.assertEqual(2, supervisor._generation)
+
+    async def test_a_failed_probe_explains_itself_until_a_probe_succeeds(self) -> None:
+        stderr = "debug1: noise\n" + "y" * 400 + " \x1b[2Jread from master failed\r\n\n"
+        supervisor = self.supervisor(max_output_bytes=4096)
+        try:
+            await supervisor.execute("first")
+            self.update_state(failing_probes=1, probe_stderr=stderr)
+            replaced = await supervisor.connection_attachment()
+            after = await supervisor.health()
+            cleared = await supervisor.health(probe=True)
+        finally:
+            await supervisor.close()
+
+        detail = after["last_probe_detail"]
+        self.assertEqual(2, replaced.generation)
+        # The detail outlives the replacement it caused and names the old master.
+        self.assertEqual((1, 255), (detail["generation"], detail["exit_code"]))
+        self.assertIsNotNone(detail["at"])
+        self.assertIsNotNone(detail["seconds"])
+        # Only the last line, bounded, with its control characters neutralised.
+        self.assertEqual(300, len(detail["stderr"]))
+        self.assertTrue(detail["stderr"].startswith("...yyy"))
+        self.assertTrue(detail["stderr"].endswith(" \ufffd[2Jread from master failed"))
+        self.assertEqual("ok", cleared["last_probe"])
+        self.assertIsNone(cleared["last_probe_detail"])
+
+    async def test_each_failed_probe_and_replacement_writes_one_log_line(self) -> None:
+        stderr = "debug1: noise\n" + "y" * 400 + " \x1b[2Jread from master failed\r\n\n"
+        supervisor = self.supervisor(max_output_bytes=4096)
+        try:
+            await supervisor.execute("first")
+            started = self.gateway_log()
+            self.update_state(failing_probes=1, probe_stderr=stderr)
+            await supervisor.connection_attachment()
+            detail = (await supervisor.health())["last_probe_detail"]
+        finally:
+            await supervisor.close()
+        (probe_at, probe, probe_fields), (_, replaced, replaced_fields) = self.gateway_log()
+
+        self.assertEqual(["master_replaced"], [event for _, event, _ in started])
+        self.assertEqual("no master to adopt", started[0][2]["reason"])
+        # The probe line is the status detail, made durable.
+        self.assertEqual("probe_failed", probe)
+        self.assertEqual(detail["at"], probe_at)
+        self.assertEqual({key: detail[key] for key in probe_fields}, probe_fields)
+        self.assertEqual({"generation", "seconds", "exit_code", "stderr"}, set(probe_fields))
+        self.assertTrue(probe_fields["stderr"].endswith(" \ufffd[2Jread from master failed"))
+        self.assertEqual("master_replaced", replaced)
+        self.assertEqual(
+            {"generation": 2, "old_generation": 1, "attempts": 1, "reason": "failed probe"},
+            {key: value for key, value in replaced_fields.items() if key != "seconds"},
+        )
+
+    async def test_the_log_says_a_transfer_spent_the_probe_budget(self) -> None:
+        with self.mocked_master([MASTER_FAILED] * 3) as supervisor:
+            async with self.transfer_in_flight(supervisor):
+                for _ in range(3):
+                    await supervisor.connection_attachment()
+
+        entries = [(event, fields.get("reason")) for _, event, fields in self.gateway_log()]
+        self.assertEqual(
+            [("probe_failed", None)] * 3
+            + [("master_replaced", "probe budget used up: 3 failed during a transfer")],
+            entries,
+        )
+
+    async def test_the_log_says_why_a_slow_master_was_replaced(self) -> None:
+        with self.mocked_master(CommandTimedOut("probe timed out")) as supervisor:
+            for _ in range(3):
+                await supervisor.connection_attachment()
+
+        # Slow probes have no line of their own; the replacement names them.
+        self.assertEqual(
+            [("master_replaced", "probe budget used up: 3 not ok, the last slow")],
+            [(event, fields["reason"]) for _, event, fields in self.gateway_log()],
+        )
+
+    async def test_a_failed_replacement_logs_its_reason_and_sanitised_error(self) -> None:
+        error = ConnectionUnavailable("SSH master exited: banner\n\x1b[2JPermission denied")
+        with self.mocked_master([]) as supervisor:
+            supervisor.transport.start_master.side_effect = error
+            with self.assertRaises(ConnectionUnavailable):
+                await supervisor.reconnect(force=True)
+
+        [(_, event, fields)] = self.gateway_log()
+        self.assertEqual("master_replace_failed", event)
+        self.assertEqual(
+            {
+                "old_generation": 1,
+                "state": "authentication_required",
+                "attempts": 1,
+                "reason": "forced reconnect",
+                "error": "\ufffd[2JPermission denied",
+            },
+            {key: value for key, value in fields.items() if key != "seconds"},
+        )
+        # The log never feeds the connection state.
+        self.assertEqual(str(error), supervisor._last_error)
+
+    async def test_a_log_that_cannot_be_written_never_breaks_a_replacement(self) -> None:
+        self.stderr.close()
+        with self.mocked_master([MASTER_FAILED]) as supervisor:
+            current = await supervisor.connection_attachment()
+
+        self.assertEqual(2, current.generation)
+
+    async def test_a_slow_user_configuration_delays_only_the_master(self) -> None:
+        # ScaleFT's `Match exec "sft resolve ..."` block made every SSH client
+        # that reads the user's configuration wait on an HTTPS request first.
+        self.update_state(config_seconds=1.0)
+        supervisor = self.supervisor(connect_timeout=5.0, probe_timeout=0.5, probe_failures=1)
+        try:
+            first = await supervisor.execute("first")
+            probes = [(await supervisor.health(probe=True))["session_healthy"] for _ in range(3)]
+            attachment = await supervisor.connection_attachment()
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:first\n", first.stdout)
+        self.assertEqual([True] * 3, probes)
+        self.assertEqual(1, attachment.generation)
+        self.assertEqual(1, self.read_state()["master_starts"])
+        self.assertEqual(["master"], self.read_state()["config_reads"])
+
+    async def test_a_check_that_runs_out_of_time_keeps_a_running_master(self) -> None:
+        supervisor = self.supervisor(control_timeout=0.2, probe_timeout=0.5)
+        try:
+            await supervisor.execute("first")
+            self.update_state(
+                stalled_check_pid=self.read_state()["master_pid"],
+                slow_probes=1,
+                slow_seconds=1.0,
+            )
+            second = await supervisor.execute("second")
+            during = await supervisor.connection_attachment()
+            health = await supervisor.health()
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:second\n", second.stdout)
+        self.assertEqual(1, during.generation)
+        self.assertEqual(1, health["probe_failures"])
+        self.assertEqual(1, self.read_state()["master_starts"])
+
+    async def test_a_check_that_runs_out_of_time_replaces_an_exited_master(self) -> None:
+        supervisor = self.supervisor(control_timeout=0.2)
+        try:
+            await supervisor.execute("first")
+            master = int(self.read_state()["master_pid"])
+            self.update_state(stalled_check_pid=master)
+            os.kill(master, signal.SIGKILL)
+            again = await supervisor.execute("again")
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:again\n", again.stdout)
+        self.assertEqual(2, again.connection_generation)
+        self.assertEqual(2, self.read_state()["master_starts"])
+
+    async def test_a_master_slow_to_answer_its_clients_is_kept(self) -> None:
+        # A starved master answered a client's hello late; with a client-side
+        # `ConnectTimeout` that read as a failed session and replaced it.
+        supervisor = self.supervisor(probe_timeout=4.0)
+        try:
+            await supervisor.execute("first")
+            self.update_state(hello_seconds=1.5)
+            second = await supervisor.execute("second")
+            during = await supervisor.connection_attachment()
+            health = await supervisor.health()
+        finally:
+            await supervisor.close()
+
+        self.assertEqual("ran:second\n", second.stdout)
+        self.assertEqual(1, during.generation)
+        self.assertEqual("ok", health["last_probe"])
+        self.assertEqual(1, self.read_state()["master_starts"])
+
+    async def test_only_the_master_bounds_its_connection_attempt(self) -> None:
+        settings = SshSettings(host="test-host", control_path=self.root / "ssh.ctl")
+        transport = OpenSshTransport(settings)
+        settings.control_path.touch()
+        attachment = SshAttachment("test-host", "/usr/bin/ssh", settings.control_path, 1)
+        ran = mock.AsyncMock(return_value=ProcessResult(0, b"", b"", False, False))
+        with mock.patch("pazuzu.transport.run_process", new=ran):
+            await transport.session("true", timeout=1)
+            await transport.control_check()
+        clients = {
+            "session": ran.await_args_list[0].args[0],
+            "check": ran.await_args_list[1].args[0],
+            "rsync": shlex.split(rsync_argv(attachment, ["--", "local/", ":remote/"])[2]),
+        }
+        for name, argv in clients.items():
+            with self.subTest(client=name):
+                self.assertFalse(any(item.startswith("ConnectTimeout") for item in argv))
+        self.assertIn("ConnectTimeout=60", transport._master_argv())
+
+    def test_gateway_clients_of_the_master_skip_the_user_configuration(self) -> None:
+        settings = SshSettings(host="test-host", control_path=self.root / "ssh.ctl")
+        attachment = SshAttachment("test-host", "/usr/bin/ssh", self.root / "ssh.ctl", 1)
+        clients = {
+            "forward": bridge_control_argv(
+                settings,
+                operation="forward",
+                listen_host="127.0.0.1",
+                listen_port=8000,
+                remote_host="127.0.0.1",
+                remote_port=8000,
+            ),
+            "bridge": bridge_session_argv(settings, remote_port=8000, remote_command=["serve"]),
+            "rsync": shlex.split(
+                rsync_argv(attachment, ["--", "local/", ":remote/"])[2]
+            ),
+        }
+        for name, argv in clients.items():
+            with self.subTest(client=name):
+                self.assertEqual(["/usr/bin/ssh", "-F", "/dev/null"], argv[:3])
+        # Authentication stays in the user's own configuration.
+        self.assertNotIn("-F", OpenSshTransport(settings)._master_argv())
 
     async def test_a_successful_probe_clears_slow_probe_failures(self) -> None:
         ok = ProcessResult(0, b"", b"", False, False)
@@ -501,7 +911,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_probe_on_a_master_that_stopped_answering_replaces_it(self) -> None:
         with self.mocked_master(
-            CommandTimedOut("probe timed out"), control_check=[True, False]
+            CommandTimedOut("probe timed out"), alive=[True, False]
         ) as supervisor:
             current = await supervisor.connection_attachment()
 
@@ -687,6 +1097,26 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int(auth_pid), 0)
 
+    async def test_cancelled_client_leaves_pending_sign_in_running(self) -> None:
+        self.update_state(auth_wait=True)
+        supervisor = self.supervisor(connect_timeout=30.0)
+        attachment = asyncio.create_task(supervisor.connection_attachment())
+        try:
+            for _ in range(100):
+                if self.read_state().get("auth_wait_pid"):
+                    break
+                await asyncio.sleep(0.01)
+            pid = self.read_state()["auth_wait_pid"]
+            attachment.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await attachment
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(supervisor.connection_attachment(), 0.2)
+            os.kill(pid, 0)
+            self.assertEqual(1, self.read_state()["master_attempts"])
+        finally:
+            await supervisor.close()
+
     async def test_background_maintenance_waits_for_manual_reauthentication(self) -> None:
         self.update_state(auth_required=True)
         supervisor = self.supervisor(probe_interval=0.01)
@@ -694,9 +1124,13 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(ConnectionUnavailable):
                 await supervisor.execute("before-login")
-            attempts = self.read_state()["master_attempts"]
+            self.assertEqual(0, (await supervisor.health())["retry_in_seconds"])
+            with self.assertRaises(ConnectionUnavailable):
+                await supervisor.connection_attachment()
+            with self.assertRaises(ConnectionUnavailable):
+                await supervisor._check(supervisor._generation)
             await asyncio.sleep(0.1)
-            self.assertEqual(attempts, self.read_state()["master_attempts"])
+            self.assertEqual(1, self.read_state()["master_attempts"])
 
             self.update_state(auth_required=False)
             connected = await supervisor.reconnect()
@@ -704,6 +1138,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             await supervisor.close()
 
         self.assertEqual("connected", connected["connection"])
+        self.assertEqual(2, self.read_state()["master_attempts"])
 
     async def test_background_probe_repairs_a_poisoned_master(self) -> None:
         supervisor = self.supervisor(probe_interval=0.05)

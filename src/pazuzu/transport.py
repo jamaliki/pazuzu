@@ -26,6 +26,41 @@ DEFAULT_MAX_SESSIONS = 8
 # The master's reply when the server, or a proxy in front of it, declines to
 # open another channel.  The connection answered, so the master is alive.
 SESSION_REFUSED = b"Session open refused by peer"
+# Only the master reads the user's SSH configuration, because authentication
+# lives there.  The gateway's clients of the master are fully described by
+# Pazuzu and read none: evaluating the user's file also runs its `Match exec`
+# commands.  ScaleFT's documented block makes each such client first call
+# `sft resolve`, an HTTPS request, so even a local `-O check` waited on the
+# network.  The clients also set no `ConnectTimeout`: OpenSSH applies it to a
+# client's hello with the master, so a master too busy to answer in time looked
+# like a failed one.  Pazuzu's own deadlines bound every client instead.
+CLIENT_CONFIG = ("-F", "/dev/null")
+# How much of a failed probe's stderr is kept for `pazuzu status`.
+PROBE_DETAIL_CHARS = 300
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """One probe's outcome; a ``failed`` probe also keeps OpenSSH's account of it.
+
+    ``stderr`` is the last non-empty line, bounded and stripped of control
+    characters.  The local client, the master, and the remote shell all write
+    to it, so it is untrusted text to report, never to act on.
+    """
+
+    outcome: str
+    exit_code: int | None = None
+    stderr: str | None = None
+
+
+def _untrusted_line(text: str) -> str:
+    """Return the last non-empty line, printable and bounded, for reporting only."""
+
+    line = next((item.strip() for item in reversed(text.splitlines()) if item.strip()), "")
+    line = "".join(char if char.isprintable() else "\ufffd" for char in line)
+    if len(line) > PROBE_DETAIL_CHARS:
+        line = "..." + line[-(PROBE_DETAIL_CHARS - 3) :]
+    return line
 
 
 def _spawn_master(argv: list[str], log_handle: Any) -> subprocess.Popen[bytes]:
@@ -166,6 +201,8 @@ class SshSettings:
     probe_timeout: float = 30.0
     probe_interval: float = 60.0
     probe_failures: int = 3
+    # A local `-O check` that outlasts this is inconclusive, not a failure.
+    control_timeout: float = 5.0
     keepalive_interval: int = 15
     keepalive_count: int = 3
     connection_attempts: int = 2
@@ -181,7 +218,9 @@ class SshSettings:
             raise ValueError("connection_attempts must be between 1 and 5")
         if not 1 <= self.probe_failures <= 10:
             raise ValueError("probe_failures must be between 1 and 10")
-        if min(self.connect_timeout, self.probe_timeout, self.probe_interval) <= 0:
+        if min(
+            self.connect_timeout, self.probe_timeout, self.probe_interval, self.control_timeout
+        ) <= 0:
             raise ValueError("SSH timeouts must be positive")
         if len(os.fsencode(self.control_path)) > 100:
             raise ValueError("control socket path is too long; choose a path below 100 bytes")
@@ -300,39 +339,82 @@ class OpenSshTransport:
     async def control_check(self) -> bool:
         """Check local master-process liveness without opening a connection."""
 
+        return await self._control_answer() is True
+
+    async def master_alive(self) -> bool:
+        """Whether the master answers, or might and its process still runs.
+
+        A starved machine can take longer than any fixed bound just to start
+        `ssh -O check`: a macOS background job's subprocesses waited minutes
+        while other work held the CPU.  Such a check says nothing about the
+        master, and replacing it would cut every transfer and bridge it
+        carries, so it counts as alive while its process runs.  OpenSSH
+        keepalives still end a master whose far side stops answering.
+        """
+
+        answer = await self._control_answer()
+        if answer is None:
+            return self._master_running()
+        return answer
+
+    async def _control_answer(self) -> bool | None:
+        """Ask the master over its socket; ``None`` when the check ran out of time."""
+
         if not self.settings.control_path.exists():
             return False
-        result = await self._control_command("check")
+        try:
+            result = await run_process(
+                self._control_argv("check"),
+                timeout=self.settings.control_timeout,
+                output_limit=4096,
+            )
+        except TimeoutError:
+            return None
+        except OSError:
+            return False
         return result.exit_code == 0
 
-    async def probe(self) -> str:
+    def _master_running(self) -> bool:
+        if self._master is not None:
+            return self._master.poll() is None
+        pid = _read_master_owner(self.settings.control_path)
+        try:
+            # An adopted master is still the session leader it was started as.
+            return pid is not None and os.getpgid(pid) == pid
+        except OSError:
+            return False
+
+    async def probe(self) -> ProbeResult:
         """Open one real session in the reserved probe slot.
 
-        Returns ``ok``; ``slow`` when no session opened within the probe
+        The outcome is ``ok``; ``slow`` when no session opened within the probe
         timeout; ``busy`` when the server answered but refused another channel;
-        or ``failed``.  Slow and busy are ambiguous: a busy login host and a
-        proxy whose upstream has gone both look like this, so callers decide
-        how many to tolerate.
+        or ``failed``, which also carries OpenSSH's exit code and last stderr
+        line.  Slow and busy are ambiguous: a busy login host and a proxy whose
+        upstream has gone both look like this, so callers decide how many to
+        tolerate.
         """
 
         timeout = self.settings.probe_timeout
         try:
             lease = await self.budget.probes().acquire_async(timeout=timeout)
         except TimeoutError:
-            return "slow"
+            return ProbeResult("slow")
         try:
             result = await self.session("true", timeout=timeout)
         except CommandTimedOut:
-            return "slow"
-        except ConnectionUnavailable:
-            return "failed"
+            return ProbeResult("slow")
+        except ConnectionUnavailable as exc:
+            return ProbeResult("failed", stderr=_untrusted_line(str(exc)))
         finally:
             lease.release()
         if result.exit_code == 0:
-            return "ok"
+            return ProbeResult("ok")
         if result.exit_code == 255 and SESSION_REFUSED in result.stderr:
-            return "busy"
-        return "failed"
+            return ProbeResult("busy")
+        return ProbeResult(
+            "failed", result.exit_code, _untrusted_line(result.stderr.decode(errors="replace"))
+        )
 
     async def _probe_until_settled(self) -> str:
         """Probe a master that answers locally, tolerating a busy remote host."""
@@ -340,7 +422,7 @@ class OpenSshTransport:
         outcome = "failed"
         for _ in range(self.settings.probe_failures):
             self._raise_if_master_exited()
-            outcome = await self.probe()
+            outcome = (await self.probe()).outcome
             if outcome not in {"slow", "busy"}:
                 break
         return outcome
@@ -352,6 +434,7 @@ class OpenSshTransport:
 
         argv = [
             self.settings.ssh_binary,
+            *CLIENT_CONFIG,
             "-T",
             "-S",
             str(self.settings.control_path),
@@ -361,8 +444,6 @@ class OpenSshTransport:
             "ControlPersist=no",
             "-o",
             "ProxyCommand=/usr/bin/false",
-            "-o",
-            "ConnectTimeout=5",
             self.settings.host,
             command,
         ]
@@ -401,20 +482,25 @@ class OpenSshTransport:
             raise ConnectionUnavailable(self._master_error("SSH master exited"))
 
     async def _control_command(self, operation: str) -> ProcessResult:
-        argv = [
+        try:
+            return await run_process(
+                self._control_argv(operation),
+                timeout=self.settings.control_timeout,
+                output_limit=4096,
+            )
+        except (OSError, TimeoutError):
+            return ProcessResult(255, b"", b"control operation failed", False, False)
+
+    def _control_argv(self, operation: str) -> list[str]:
+        return [
             self.settings.ssh_binary,
+            *CLIENT_CONFIG,
             "-S",
             str(self.settings.control_path),
-            "-o",
-            "ConnectTimeout=5",
             "-O",
             operation,
             self.settings.host,
         ]
-        try:
-            return await run_process(argv, timeout=5.0, output_limit=4096)
-        except (OSError, TimeoutError):
-            return ProcessResult(255, b"", b"control operation failed", False, False)
 
     def _master_argv(self) -> list[str]:
         return [
@@ -493,6 +579,7 @@ def bridge_control_argv(
     )
     return [
         settings.ssh_binary,
+        *CLIENT_CONFIG,
         "-S",
         str(settings.control_path),
         "-o",
@@ -543,6 +630,7 @@ def bridge_session_argv(
     wrapped_command += shlex.join(remote_command)
     return [
         settings.ssh_binary,
+        *CLIENT_CONFIG,
         "-T",
         "-S",
         str(settings.control_path),
@@ -687,9 +775,11 @@ def run_bridge(
 
 
 __all__ = [
+    "CLIENT_CONFIG",
     "DEFAULT_MAX_SESSIONS",
     "SESSION_REFUSED",
     "OpenSshTransport",
+    "ProbeResult",
     "ShellAttachment",
     "SshAttachment",
     "SshSettings",

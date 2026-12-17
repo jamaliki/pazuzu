@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import sys
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -13,7 +15,7 @@ from .errors import CommandTimedOut, ConnectionUnavailable, PazuzuError, Uncerta
 from .lease import SessionLeasePool
 from .process import ProcessResult
 from .transfer import copy_argv, rsync_argv, run_transfer
-from .transport import OpenSshTransport, SshAttachment, SshSettings
+from .transport import OpenSshTransport, SshAttachment, SshSettings, _untrusted_line
 
 AUTH_MARKERS = (
     "authentication failed",
@@ -23,11 +25,26 @@ AUTH_MARKERS = (
     "not logged in",
     "permission denied",
     "waiting on browser",
+    "waiting on existing login process",
 )
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _log(event: str, *, at: str | None = None, **fields: Any) -> None:
+    """Write one line about the connection to stderr, which the LaunchAgent keeps.
+
+    Status shows only the latest probe, so this is the record a post-mortem
+    reads.  Values are JSON, so a line stays ASCII and never splits; callers
+    pass only bounded values, and remote text only as ``_untrusted_line``
+    returns it.  A log that cannot be written never breaks the connection.
+    """
+
+    values = " ".join(f"{key}={json.dumps(value)}" for key, value in fields.items())
+    with contextlib.suppress(OSError, ValueError):
+        print(f"{at or _now()} pazuzu gateway: {event} {values}", file=sys.stderr, flush=True)
 
 
 def _bounded_backoff(failures: int) -> float:
@@ -104,13 +121,17 @@ class OpenSshSupervisor:
     decisions alone; it is never held across an operation or while waiting for
     a session, so a long transfer delays nothing except work queued behind a
     full budget.  Health probes use a reserved slot, and concurrent callers
-    share one probe instead of each opening another session.
+    share one probe instead of each opening another session.  While a transfer
+    runs, slow probes never replace a master that still answers, and failed
+    ones replace it only once they use up the probe budget.  Each failed
+    probe and each replacement, with its reason, is logged to stderr.
     """
 
     def __init__(self, settings: SshSettings) -> None:
         self.settings = settings
         self.transport = OpenSshTransport(settings)
         self._repair_lock = asyncio.Lock()
+        self._master_start: asyncio.Task[None] | None = None
         self._slots = _SessionSlots(self.transport.budget.operations())
         self._probe_flight: tuple[int, asyncio.Task[str]] | None = None
         # Counts every attempt to adopt or replace a master, including failed
@@ -128,8 +149,12 @@ class OpenSshSupervisor:
         self._failures = 0
         self._next_attempt = 0.0
         self._probe_failures = 0
+        # Probes since the last good one that failed, rather than ran slow.
+        self._failed_probes = 0
         self._last_probe: str | None = None
         self._last_probe_seconds: float | None = None
+        self._last_probe_detail: dict[str, Any] | None = None
+        self._transfers = 0
 
     @property
     def maintenance(self) -> asyncio.Task[None] | None:
@@ -241,9 +266,13 @@ class OpenSshSupervisor:
         build = copy_argv if tool == "cp" else rsync_argv
         argv = build(self._attachment(max(1, self._generation)), arguments, executable=executable)
         async with self._operation(timeout) as (generation, remaining):
-            result = await run_transfer(
-                argv, timeout=remaining, output_limit=self.settings.max_output_bytes
-            )
+            self._transfers += 1
+            try:
+                result = await run_transfer(
+                    argv, timeout=remaining, output_limit=self.settings.max_output_bytes
+                )
+            finally:
+                self._transfers -= 1
         if result.exit_code == 255:
             await self._safe_repair_after_command(generation)
         return self._command_result(result, generation)
@@ -276,10 +305,14 @@ class OpenSshSupervisor:
             "last_probe": self._last_probe,
             "probe_failures": self._probe_failures,
             "last_probe_seconds": self._last_probe_seconds,
+            "last_probe_detail": (
+                dict(self._last_probe_detail) if self._last_probe_detail else None
+            ),
             "retry_in_seconds": round(retry_in, 1),
             "max_sessions": self.settings.max_sessions,
             "operations_active": self._slots.active,
             "operations_waiting": self._slots.waiting,
+            "transfers_active": self._transfers,
         }
 
     def _attachment(self, generation: int) -> SshAttachment:
@@ -347,8 +380,9 @@ class OpenSshSupervisor:
         self._wake.set()
         task, self._maintainer = self._maintainer, None
         flight, self._probe_flight = self._probe_flight, None
-        for pending in (task, flight[1] if flight else None):
-            if pending is not None:
+        master_start, self._master_start = self._master_start, None
+        for pending in (task, flight[1] if flight else None, master_start):
+            if pending is not None and (pending is not master_start or not pending.done()):
                 pending.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending
@@ -365,16 +399,25 @@ class OpenSshSupervisor:
         return True
 
     async def _ensure_connected(self, *, respect_backoff: bool = True) -> int:
-        if self._state == "connected" and await self.transport.control_check():
+        if self._state == "connected" and await self.transport.master_alive():
             return self._generation
         await self._connect(force=False, respect_backoff=respect_backoff)
         return self._generation
 
     async def _connect(self, *, force: bool, respect_backoff: bool = True) -> None:
         async with self._repair_lock:
-            if not force and self._state == "connected" and await self.transport.control_check():
+            if self._master_start is not None and not self._master_start.done():
+                await asyncio.shield(self._master_start)
                 return
-            if not force and respect_backoff and time.monotonic() < self._next_attempt:
+            if force:
+                reason = "forced reconnect"
+            elif self._state == "connected":
+                if await self.transport.master_alive():
+                    return
+                reason = "master stopped answering"
+            else:
+                reason = f"connection {self._state}"
+            if not force and respect_backoff and self._automatic_repair_blocked():
                 raise ConnectionUnavailable(self._unavailable_message())
             if not force and self._generation == 0:
                 self._repair_epoch += 1
@@ -382,11 +425,26 @@ class OpenSshSupervisor:
                     self._generation += 1
                     self._record_connected()
                     return
-            await self._replace_master()
+                reason = "no master to adopt"
+            await self._replace_master(reason)
 
-    async def _replace_master(self) -> None:
+    async def _replace_master(self, reason: str) -> None:
+        """Wait for one gateway-owned attempt, even if a client disconnects."""
+
+        task = asyncio.create_task(self._start_replacement(reason), name="pazuzu-master")
+        task.add_done_callback(self._observe_master_start)
+        self._master_start = task
+        await asyncio.shield(task)
+
+    @staticmethod
+    def _observe_master_start(task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _start_replacement(self, reason: str) -> None:
         self._repair_epoch += 1
         self._state = "reconnecting"
+        old_generation, started = self._generation, time.monotonic()
         await self.transport.stop_master()
         errors: list[str] = []
         for attempt in range(self.settings.connection_attempts):
@@ -394,6 +452,14 @@ class OpenSshSupervisor:
                 await self.transport.start_master()
                 self._generation += 1
                 self._record_connected()
+                _log(
+                    "master_replaced",
+                    generation=self._generation,
+                    old_generation=old_generation,
+                    attempts=attempt + 1,
+                    seconds=round(time.monotonic() - started, 3),
+                    reason=reason,
+                )
                 return
             except (ConnectionUnavailable, CommandTimedOut) as exc:
                 errors.append(str(exc))
@@ -404,6 +470,16 @@ class OpenSshSupervisor:
                     await asyncio.sleep(min(2.0, 0.5 * (2**attempt)))
         detail = errors[-1] if errors else "unknown SSH startup failure"
         self._record_failure(detail)
+        _log(
+            "master_replace_failed",
+            old_generation=old_generation,
+            state=self._state,
+            attempts=len(errors),
+            seconds=round(time.monotonic() - started, 3),
+            reason=reason,
+            # The master's log may quote the server, so only its sanitised last line.
+            error=_untrusted_line(detail),
+        )
         raise ConnectionUnavailable(self._unavailable_message())
 
     async def _safe_repair_after_command(self, generation: int) -> bool:
@@ -429,9 +505,17 @@ class OpenSshSupervisor:
         connection, and replacing it would drop every bridge and in-flight
         command and make that same host authenticate a new one.  Such a master
         is replaced only after ``probe_failures`` consecutive failures, which
-        also covers a proxy whose upstream has silently gone.  A master that
-        fails the session any other way, or no longer answers, is replaced at
-        once.
+        also covers a proxy whose upstream has silently gone.  While a transfer
+        runs it is not replaced for slow probes at all: the probe's channel
+        opens behind the upload on the same connection, so it is expected to be
+        slow, and the master's keepalives still end a connection whose far side
+        stops answering.  A master that no longer answers is replaced at once,
+        and so is one that fails the session any other way unless a transfer
+        runs.  A transfer is never replayed, so while one runs a failed probe
+        counts against the same ``probe_failures`` budget instead: on a starved
+        machine a probe has failed although its channel opened and closed
+        normally.  A local check that merely runs out of time while the
+        master's process runs is not an answer either way.
 
         The probe runs outside the repair lock in its own reserved slot, so it
         never waits for, or is mistaken for, ordinary work.  When several
@@ -451,16 +535,40 @@ class OpenSshSupervisor:
                 if self._state == "connected":
                     return "replaced"
                 raise ConnectionUnavailable(self._unavailable_message())
-            if (
-                outcome in {"slow", "busy"}
-                and self._probe_failures < self.settings.probe_failures
-                and await self.transport.control_check()
-            ):
+            if self._master_start is not None and not self._master_start.done():
+                await asyncio.shield(self._master_start)
+                return "replaced"
+            if outcome == "failed":
+                # Only a real probe of the connected master; ``failed`` is also
+                # what a check assumes when no master is connected.
+                tolerated = (
+                    self._state == "connected"
+                    and self._transfers
+                    and self._failed_probes < self.settings.probe_failures
+                )
+            else:
+                tolerated = (
+                    self._transfers or self._probe_failures < self.settings.probe_failures
+                )
+            if tolerated and await self.transport.master_alive():
                 return "degraded"
-            if self._state != "connected" and time.monotonic() < self._next_attempt:
+            if self._state != "connected" and self._automatic_repair_blocked():
                 raise ConnectionUnavailable(self._unavailable_message())
-            await self._replace_master()
+            await self._replace_master(self._replacement_reason(outcome, bool(tolerated)))
             return "replaced"
+
+    def _replacement_reason(self, outcome: str, tolerated: bool) -> str:
+        """Say why ``_check`` replaces the master, for the log."""
+
+        if self._state != "connected":
+            return f"connection {self._state}"
+        if tolerated:
+            return f"{outcome} probe, and the master stopped answering"
+        if outcome == "failed" and not self._transfers:
+            return "failed probe"
+        if outcome == "failed":
+            return f"probe budget used up: {self._failed_probes} failed during a transfer"
+        return f"probe budget used up: {self._probe_failures} not ok, the last {outcome}"
 
     async def _probe(self) -> str:
         """Probe the current master once, sharing an in-flight probe with concurrent callers."""
@@ -475,17 +583,31 @@ class OpenSshSupervisor:
 
     async def _run_probe(self, epoch: int) -> str:
         started = time.monotonic()
-        outcome = await self.transport.probe()
+        probe = await self.transport.probe()
         # A probe that overlapped a repair says nothing about the new master.
         if epoch == self._repair_epoch:
-            self._last_probe = outcome
+            self._last_probe = probe.outcome
             self._last_probe_seconds = round(time.monotonic() - started, 3)
-            if outcome == "ok":
+            if probe.outcome == "ok":
                 self._probe_failures = 0
+                self._failed_probes = 0
+                self._last_probe_detail = None
                 self._last_success_at = _now()
             else:
                 self._probe_failures += 1
-        return outcome
+            if probe.outcome == "failed":
+                self._failed_probes += 1
+                # Kept until a probe succeeds, past the replacement it may
+                # cause, so status can still say why the master was replaced.
+                self._last_probe_detail = {
+                    "at": _now(),
+                    "generation": self._generation,
+                    "seconds": self._last_probe_seconds,
+                    "exit_code": probe.exit_code,
+                    "stderr": probe.stderr,
+                }
+                _log("probe_failed", **self._last_probe_detail)
+        return probe.outcome
 
     async def _replay_once(self, command: str, stdin: bytes, timeout: float) -> CommandResult:
         replay, generation = await self._run_session(command, stdin, timeout)
@@ -504,6 +626,7 @@ class OpenSshSupervisor:
         self._failures = 0
         self._next_attempt = 0.0
         self._probe_failures = 0
+        self._failed_probes = 0
         self._last_probe = None
 
     def _record_failure(self, detail: str) -> None:
@@ -511,7 +634,14 @@ class OpenSshSupervisor:
         self._last_failure_at = _now()
         self._last_error = detail[-2000:]
         self._failures += 1
-        self._next_attempt = time.monotonic() + _bounded_backoff(self._failures)
+        self._next_attempt = (
+            0.0
+            if self._state == "authentication_required"
+            else time.monotonic() + _bounded_backoff(self._failures)
+        )
+
+    def _automatic_repair_blocked(self) -> bool:
+        return self._state == "authentication_required" or time.monotonic() < self._next_attempt
 
     def _unavailable_message(self) -> str:
         detail = self._last_error or "SSH connection is unavailable"
