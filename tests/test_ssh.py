@@ -123,11 +123,13 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 child.kill()
                 child.wait()
 
-    def test_browser_authorization_wait_is_authentication_required(self) -> None:
-        self.assertEqual(
-            "authentication_required",
-            classify_connection_failure("Waiting on browser..."),
-        )
+    def test_scaleft_login_waits_are_authentication_required(self) -> None:
+        for message in ("Waiting on browser...", "Waiting on existing Login process..."):
+            with self.subTest(message=message):
+                self.assertEqual(
+                    "authentication_required",
+                    classify_connection_failure(f"{message}\nConnection timed out during banner exchange"),
+                )
 
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -1095,6 +1097,26 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int(auth_pid), 0)
 
+    async def test_cancelled_client_leaves_pending_sign_in_running(self) -> None:
+        self.update_state(auth_wait=True)
+        supervisor = self.supervisor(connect_timeout=30.0)
+        attachment = asyncio.create_task(supervisor.connection_attachment())
+        try:
+            for _ in range(100):
+                if self.read_state().get("auth_wait_pid"):
+                    break
+                await asyncio.sleep(0.01)
+            pid = self.read_state()["auth_wait_pid"]
+            attachment.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await attachment
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(supervisor.connection_attachment(), 0.2)
+            os.kill(pid, 0)
+            self.assertEqual(1, self.read_state()["master_attempts"])
+        finally:
+            await supervisor.close()
+
     async def test_background_maintenance_waits_for_manual_reauthentication(self) -> None:
         self.update_state(auth_required=True)
         supervisor = self.supervisor(probe_interval=0.01)
@@ -1102,9 +1124,13 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(ConnectionUnavailable):
                 await supervisor.execute("before-login")
-            attempts = self.read_state()["master_attempts"]
+            self.assertEqual(0, (await supervisor.health())["retry_in_seconds"])
+            with self.assertRaises(ConnectionUnavailable):
+                await supervisor.connection_attachment()
+            with self.assertRaises(ConnectionUnavailable):
+                await supervisor._check(supervisor._generation)
             await asyncio.sleep(0.1)
-            self.assertEqual(attempts, self.read_state()["master_attempts"])
+            self.assertEqual(1, self.read_state()["master_attempts"])
 
             self.update_state(auth_required=False)
             connected = await supervisor.reconnect()
@@ -1112,6 +1138,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             await supervisor.close()
 
         self.assertEqual("connected", connected["connection"])
+        self.assertEqual(2, self.read_state()["master_attempts"])
 
     async def test_background_probe_repairs_a_poisoned_master(self) -> None:
         supervisor = self.supervisor(probe_interval=0.05)

@@ -278,6 +278,9 @@ OpenSSH probes the encrypted connection every 15 seconds, Pazuzu opens a real
 session once a minute, and a failed connection is retried with bounded backoff
 up to one minute. `pazuzu status --probe` distinguishes `connected`,
 `reconnecting`, `offline`, and `authentication_required`.
+If the SSH provider reports that sign-in is required or a browser sign-in is
+still pending when startup fails, Pazuzu waits for an explicit `pazuzu reconnect`.
+Set `pazuzu serve --connect-timeout` to give the initial sign-in more time.
 
 Login hosts can take tens of seconds to start a session while the connection
 itself is fine. Replacing the master then would drop every bridge and command

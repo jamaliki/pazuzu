@@ -25,6 +25,7 @@ AUTH_MARKERS = (
     "not logged in",
     "permission denied",
     "waiting on browser",
+    "waiting on existing login process",
 )
 
 
@@ -130,6 +131,7 @@ class OpenSshSupervisor:
         self.settings = settings
         self.transport = OpenSshTransport(settings)
         self._repair_lock = asyncio.Lock()
+        self._master_start: asyncio.Task[None] | None = None
         self._slots = _SessionSlots(self.transport.budget.operations())
         self._probe_flight: tuple[int, asyncio.Task[str]] | None = None
         # Counts every attempt to adopt or replace a master, including failed
@@ -378,8 +380,9 @@ class OpenSshSupervisor:
         self._wake.set()
         task, self._maintainer = self._maintainer, None
         flight, self._probe_flight = self._probe_flight, None
-        for pending in (task, flight[1] if flight else None):
-            if pending is not None:
+        master_start, self._master_start = self._master_start, None
+        for pending in (task, flight[1] if flight else None, master_start):
+            if pending is not None and (pending is not master_start or not pending.done()):
                 pending.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending
@@ -403,6 +406,9 @@ class OpenSshSupervisor:
 
     async def _connect(self, *, force: bool, respect_backoff: bool = True) -> None:
         async with self._repair_lock:
+            if self._master_start is not None and not self._master_start.done():
+                await asyncio.shield(self._master_start)
+                return
             if force:
                 reason = "forced reconnect"
             elif self._state == "connected":
@@ -411,7 +417,7 @@ class OpenSshSupervisor:
                 reason = "master stopped answering"
             else:
                 reason = f"connection {self._state}"
-            if not force and respect_backoff and time.monotonic() < self._next_attempt:
+            if not force and respect_backoff and self._automatic_repair_blocked():
                 raise ConnectionUnavailable(self._unavailable_message())
             if not force and self._generation == 0:
                 self._repair_epoch += 1
@@ -423,6 +429,19 @@ class OpenSshSupervisor:
             await self._replace_master(reason)
 
     async def _replace_master(self, reason: str) -> None:
+        """Wait for one gateway-owned attempt, even if a client disconnects."""
+
+        task = asyncio.create_task(self._start_replacement(reason), name="pazuzu-master")
+        task.add_done_callback(self._observe_master_start)
+        self._master_start = task
+        await asyncio.shield(task)
+
+    @staticmethod
+    def _observe_master_start(task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _start_replacement(self, reason: str) -> None:
         self._repair_epoch += 1
         self._state = "reconnecting"
         old_generation, started = self._generation, time.monotonic()
@@ -516,6 +535,9 @@ class OpenSshSupervisor:
                 if self._state == "connected":
                     return "replaced"
                 raise ConnectionUnavailable(self._unavailable_message())
+            if self._master_start is not None and not self._master_start.done():
+                await asyncio.shield(self._master_start)
+                return "replaced"
             if outcome == "failed":
                 # Only a real probe of the connected master; ``failed`` is also
                 # what a check assumes when no master is connected.
@@ -530,7 +552,7 @@ class OpenSshSupervisor:
                 )
             if tolerated and await self.transport.master_alive():
                 return "degraded"
-            if self._state != "connected" and time.monotonic() < self._next_attempt:
+            if self._state != "connected" and self._automatic_repair_blocked():
                 raise ConnectionUnavailable(self._unavailable_message())
             await self._replace_master(self._replacement_reason(outcome, bool(tolerated)))
             return "replaced"
@@ -612,7 +634,14 @@ class OpenSshSupervisor:
         self._last_failure_at = _now()
         self._last_error = detail[-2000:]
         self._failures += 1
-        self._next_attempt = time.monotonic() + _bounded_backoff(self._failures)
+        self._next_attempt = (
+            0.0
+            if self._state == "authentication_required"
+            else time.monotonic() + _bounded_backoff(self._failures)
+        )
+
+    def _automatic_repair_blocked(self) -> bool:
+        return self._state == "authentication_required" or time.monotonic() < self._next_attempt
 
     def _unavailable_message(self) -> str:
         detail = self._last_error or "SSH connection is unavailable"
