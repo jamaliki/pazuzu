@@ -468,6 +468,150 @@ application names, remote paths, project policy, or provider-specific recovery.
 Pazuzu never stores the remote command, standard input, or output after the
 request completes.
 
+## Attach to a running Slurm job
+
+```bash
+pazuzu attach 12345 -- /bin/hostname
+```
+
+This starts a new foreground step inside your running single-node allocation.
+It does not join an existing process or request another allocation. The step
+requests one CPU and waits up to ten seconds for space. The SSH channel uses
+the gateway master without a PTY. Pazuzu passes standard streams directly to
+the child and never retries a lost connection. Use `PazuzuClient.attach_slurm`
+for the same operation from Python.
+
+## Codex on a CPU worker through Slurm
+
+Use the login host's existing gateway connection when the worker does not
+accept SSH from your laptop. The login shell must resolve `codex` to
+`~/.local/bin/codex`, a symlink to a shared binary. Check the exact target
+before installing the launcher. Keep the target for rollback. The login
+host needs socat. Use the same absolute path to a uv-managed Python
+3.10 or newer on the login host and worker.
+
+```bash
+pazuzu codex launcher install "$TARGET"
+pazuzu codex start --partition cpu
+pazuzu codex status
+```
+
+Run site checks before submitting. The default request uses one CPU, 2 GiB,
+no GPUs and 30 minutes. If the reply is lost, check the queue before taking
+any further action. Do not repeat the submission.
+
+Sign in through the site's approved flow. After Slurm starts the job,
+install a Mac LaunchAgent for that specific job. It never submits work:
+
+```bash
+pazuzu codex manage 12345 "$REMOTE_PYTHON"
+pazuzu service status
+```
+
+After setup, run the site checks and confirm permission to request CPU time.
+On the Mac, use the default gateway and run:
+
+```bash
+pazuzu codex up --hours 8
+pazuzu codex status
+pazuzu service status
+```
+
+`up` reuses one pending or running Codex job without changing its deadline.
+With no job, it requests one CPU and 2 GiB for the stated hours on partition
+`cpu`. Override the partition with `--partition`. The relay uses the previous
+LaunchAgent's remote Python path. Supply `--python "$REMOTE_PYTHON"` if
+you have no saved agent or the path changed.
+
+Wait for the job to show `RUNNING` and the Codex bridge to show `ready`
+before connecting. The agent reconnects only to this job. It never renews
+the allocation. If submission loses its reply, inspect the queue before
+doing anything else. Use `codex manage` with the confirmed job ID to repair
+the relay without submitting another job.
+
+Configure the desktop SSH alias with the gateway's exact host and control
+socket. Only use a socket that belongs to this gateway. Keep direct fallback
+disabled. This alias shares the gateway master, so the gateway must be up.
+
+```sshconfig
+Host codex-slurm
+    HostName your-login-host
+    User your-cluster-user
+    ControlPath /absolute/path/to/gateway-control-socket
+    ControlMaster no
+    ControlPersist no
+    ProxyCommand /usr/bin/false
+    ForwardAgent no
+    BatchMode yes
+```
+
+Select the alias under Settings > Connections > SSH. The batch job owns
+the Codex server. Each desktop proxy opens a new stream on the login
+host's private relay socket. The relay shares a single Slurm step across
+clients. Other SSH commands still run on the login host. Check
+`/proc/self/cgroup` from the remote chat before doing substantive work.
+The relay shares one CPU via Slurm's `--overlap` and uses `--unbuffered`.
+The agent also forwards a private Mac socket for
+`codex --remote "unix://$HOME/Library/Caches/pazuzu/codex.sock"`.
+After a disconnect, Pazuzu restores the relay for the same job only.
+Clients must reconnect. Pazuzu never replays old streams or prompts.
+Remove the agent with `pazuzu service remove-bridge codex`. Removing
+the agent does not stop the job.
+The batch job keeps its own private server until it exits or reaches the time
+limit. Closing the app does not end the allocation.
+
+To restore the original symlink, use `pazuzu codex launcher remove "$TARGET"`.
+The installer refuses to replace a launcher that no longer matches its source.
+
+## Direct worker SSH on sites that support it
+
+Use this only where the site allows SSH to the allocated worker through the
+gateway and places SSH sessions inside the job. The worker needs `codex` on
+its login PATH. Use the site's approved sign-in method on the worker.
+
+After the site checks, request one CPU, 2 GiB and no GPUs for 30 minutes:
+
+```bash
+pazuzu codex start --partition cpu
+pazuzu codex status
+```
+
+The job starts a Codex server on a private Unix socket. The desktop app can
+start its own server over SSH. Slurm limits both processes to the same job
+only if the site adopts SSH sessions. The job lasts until the server exits
+or the time limit expires, even when the desktop disconnects.
+
+If a submission loses its reply, check status and the queue. Do not repeat
+the submission. Status returns null for an empty queue. On sites where you
+trust the scheduler and your private job logs, configure OpenSSH to read
+the current worker's public key through the gateway:
+
+```sshconfig
+Host codex-worker
+    HostName pazuzu-codex
+    User your-cluster-user
+    ProxyCommand /absolute/path/to/pazuzu codex proxy
+    KnownHostsCommand /absolute/path/to/pazuzu codex host-key
+    HostKeyAlgorithms ssh-ed25519
+    StrictHostKeyChecking yes
+    UserKnownHostsFile none
+    GlobalKnownHostsFile none
+    UpdateHostKeys no
+    ForwardAgent no
+    ControlPath none
+    BatchMode yes
+```
+
+The job reads the public Ed25519 host key on the worker. OpenSSH checks the
+key against the record for the current job and node on each new connection.
+The proxy refuses to connect without a single running job. To restrict it to
+one allocation, append the exact job ID and worker to `codex proxy`.
+
+The worker authenticates your account separately. Use the site's approved
+worker identity. Verify that the shell belongs to the allocated job before
+starting Codex. Add the alias in the desktop app under Settings >
+Connections > SSH, then choose the remote project folder.
+
 ## Managed service bridges
 
 Use a bridge when a lightweight remote HTTP service should remain available on

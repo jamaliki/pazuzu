@@ -147,6 +147,21 @@ class PazuzuClient:
             return status
         return SlurmStatus(job_id=job_id, state="UNKNOWN", source="none")
 
+    async def attach_slurm(self, job_id: str, argv: Sequence[str]) -> int:
+        """Run one foreground step on a single worker owned by this user."""
+        from .attach import step_command, stream
+
+        validate_job_id(job_id)
+        result = await self.read(
+            f"""squeue -h -u "$USER" -j {job_id} -o '%i|%T|%N'""", timeout=30
+        )
+        self._require_success(result, "squeue")
+        fields = result.stdout.strip().split("|")
+        if (result.stdout_truncated or result.stderr.strip() or len(fields) != 3
+                or fields[:2] != [job_id, "RUNNING"]):
+            raise PazuzuError("Expected one running job owned by this account.")
+        return await stream(self.socket_path, command=step_command(job_id, fields[2], argv))
+
     async def cancel_slurm(self, job_id: str) -> CommandResult:
         """Cancel one job without replaying an uncertain `scancel`."""
 

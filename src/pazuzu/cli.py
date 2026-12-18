@@ -49,6 +49,35 @@ def _parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="operation", required=True)
 
+    attach = subparsers.add_parser("attach", help="run a foreground step in a running job")
+    attach.add_argument("--socket", type=_path, default=_socket_default())
+    attach.add_argument("job_id")
+    attach.add_argument("argv", nargs=argparse.REMAINDER)
+
+    codex = subparsers.add_parser("codex", help="manage a CPU session for Codex over SSH")
+    codex.add_argument("--socket", type=_path, default=_socket_default())
+    actions = codex.add_subparsers(dest="action", required=True)
+    up = actions.add_parser("up", help="reuse or request one CPU job and manage its Mac relay")
+    up.add_argument("--hours", type=int, required=True, help="whole hours for a new job only")
+    up.add_argument("--partition", default="cpu")
+    up.add_argument("--python", help="absolute remote uv Python path (defaults to last relay)")
+    start = actions.add_parser("start", help="request one CPU worker")
+    start.add_argument("--partition", required=True)
+    start.add_argument("--time-limit", default="00:30:00")
+    actions.add_parser("status", help="show the current allocation")
+    launcher = actions.add_parser("launcher", help="install or remove the Slurm login launcher")
+    launcher.add_argument("mode", choices=("install", "remove"))
+    launcher.add_argument("target", help="exact target of the original Codex symlink")
+    launcher.add_argument("--previous", help="SHA-256 of the installed launcher to upgrade")
+    for name in ("manage", "serve"):
+        relay = actions.add_parser(name, help="manage a relay for one existing Codex job")
+        relay.add_argument("job_id")
+        relay.add_argument("python", help="absolute remote Python interpreter from uv")
+    proxy = actions.add_parser("proxy", help="forward OpenSSH stdio to the allocated worker")
+    proxy.add_argument("job_id", nargs="?")
+    proxy.add_argument("worker", nargs="?")
+    actions.add_parser("host-key", help="return the active worker key for OpenSSH")
+
     serve = subparsers.add_parser("serve", help="run the local connection gateway")
     serve.add_argument("--host", default=os.environ.get("PAZUZU_HOST"), required=False)
     serve.add_argument("--socket", type=_path, default=_socket_default())
@@ -204,6 +233,45 @@ def _read_stdin() -> bytes:
 
 
 async def _run(arguments: argparse.Namespace) -> int:
+    if arguments.operation == "attach":
+        return await PazuzuClient(arguments.socket).attach_slurm(arguments.job_id, arguments.argv)
+    if arguments.operation == "codex":
+        from .codex import allocation, proxy_worker, start_session, worker_key
+
+        client = PazuzuClient(arguments.socket)
+        if arguments.action == "up":
+            from .codex import up
+
+            result = await up(client, arguments.hours, arguments.partition, arguments.python)
+            print(json.dumps(result, indent=2))
+            return 0
+        if arguments.action in {"manage", "serve"}:
+            from .codex_service import supervise
+            from .launchd import install_codex
+
+            if not Path(arguments.python).is_absolute():
+                raise ValueError("Provide an absolute remote Python path.")
+            if arguments.action == "serve":
+                return await supervise(client, arguments.job_id, arguments.python)
+            print(install_codex(arguments.job_id, arguments.python))
+            return 0
+        if arguments.action == "launcher":
+            from .codex_launcher import configure_launcher
+
+            await configure_launcher(client, arguments.target, remove=arguments.mode == "remove",
+                                     previous=arguments.previous)
+            return 0
+        if arguments.action == "host-key":
+            print(await worker_key(client))
+            return 0
+        if arguments.action == "proxy":
+            return await proxy_worker(client, arguments.job_id, arguments.worker)
+        if arguments.action == "start":
+            handle = await start_session(client, arguments.partition, arguments.time_limit)
+            print(json.dumps(handle.as_dict(), indent=2))
+        else:
+            print(json.dumps(await allocation(client), indent=2))
+        return 0
     if arguments.operation == "service":
         if arguments.service_operation == "install":
             if not arguments.host:

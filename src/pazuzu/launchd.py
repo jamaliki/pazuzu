@@ -237,6 +237,26 @@ def install_bridge(
     )
 
 
+def codex_python() -> str | None:
+    args = _program_arguments(_bridge_label("codex"))
+    if len(args) == 5 and args[1:3] == ["codex", "serve"]:
+        return args[4]
+    return None
+
+
+def install_codex(job_id: str, python: str) -> Path:
+    """Restart on a crash, but stop when the allocation ends."""
+    from .slurm import validate_job_id
+
+    label = _bridge_label("codex")
+    args = [str(_executable("pazuzu")), "codex", "serve", validate_job_id(job_id), python]
+    if _program_arguments(label)[1:] == args[1:] and _loaded(label) and _ready(label):
+        return _agent_path(label)
+    content = _plist(label, args, "bridge-codex")
+    content["KeepAlive"] = {"SuccessfulExit": False}
+    return _install(label, content)
+
+
 def remove_bridge(name: str) -> Path | None:
     """Unload and remove one named bridge."""
 
@@ -292,6 +312,8 @@ def _tcp_listener_ready(host: str, port: str | None) -> bool:
 
 
 def _ready(label: str) -> bool:
+    if label == _bridge_label("codex") and "serve" in _program_arguments(label):
+        return _unix_listener_ready(default_state_dir() / "codex.sock")
     if label == GATEWAY_LABEL:
         return _unix_listener_ready(default_socket_path())
     arguments = _program_arguments(label)
