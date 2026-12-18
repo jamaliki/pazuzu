@@ -78,6 +78,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             tools = await session.list_tools()
             names = {tool.name for tool in tools.tools}
             response = await session.call_tool("execute", {"command": "from-mcp"})
+            batch = await session.call_tool("execute_batch", {"commands": ["pwd", "hostname"]})
             submitted = await session.call_tool(
                 "submit_slurm_job",
                 {
@@ -101,6 +102,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 "cancel_slurm_job",
                 "connection_health",
                 "execute",
+                "execute_batch",
                 "inspect_slurm_job",
                 "reconnect",
                 "slurm_queue",
@@ -111,6 +113,8 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             names,
         )
         self.assertFalse(response.isError)
+        self.assertFalse(batch.isError)
+        self.assertIn("&&", batch.structuredContent["stdout"])
         self.assertEqual("ran:from-mcp\n", response.structuredContent["stdout"])
         self.assertFalse(submitted.isError)
         self.assertEqual("12345", submitted.structuredContent["job_id"])

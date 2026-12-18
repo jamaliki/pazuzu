@@ -11,13 +11,13 @@ import stat
 import sys
 from pathlib import Path
 
+from .client import PazuzuClient
 from .errors import PazuzuError
 from .gateway import (
     GatewayServer,
     call_gateway,
     default_control_path,
     default_socket_path,
-    execute_via_gateway,
 )
 from .launchd import (
     install_bridge,
@@ -61,6 +61,8 @@ def _parser() -> argparse.ArgumentParser:
         help="SSH channels Pazuzu may hold at once: bridges, commands, transfers, and probes",
     )
     serve.add_argument("--connect-timeout", type=float, default=60.0)
+    serve.add_argument("--warm-sessions", type=int, choices=(0, 1, 2), default=0,
+                       help="prepare single-use Bash channels for commands")
     serve.add_argument("--probe-interval", type=float, default=60.0)
     serve.add_argument("--probe-timeout", type=float, default=30.0)
     serve.add_argument(
@@ -97,6 +99,10 @@ def _parser() -> argparse.ArgumentParser:
         help="send no standard input, like ssh -n",
     )
     execute.add_argument("command", nargs=argparse.REMAINDER)
+    batch = subparsers.add_parser("batch", help="run related commands in order on one channel")
+    batch.add_argument("--socket", type=_path, default=_socket_default())
+    batch.add_argument("--timeout", type=float, default=120.0)
+    batch.add_argument("commands", nargs="+", help="quote each command separately")
 
     bridge = subparsers.add_parser(
         "bridge", help="forward one loopback port and run its remote service"
@@ -140,6 +146,7 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--with-mcp", action="store_true")
     install.add_argument("--mcp-port", type=int, default=8767)
     install.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
+    install.add_argument("--warm-sessions", type=int, choices=(0, 1, 2), default=0)
     install_bridge_command = service_commands.add_parser(
         "install-bridge", help="install an auto-restarting generic service bridge"
     )
@@ -164,6 +171,7 @@ async def _serve(arguments: argparse.Namespace) -> None:
         control_path=arguments.control_path,
         ssh_binary=arguments.ssh,
         connect_timeout=arguments.connect_timeout,
+        warm_sessions=arguments.warm_sessions,
         probe_interval=arguments.probe_interval,
         probe_timeout=arguments.probe_timeout,
         probe_failures=arguments.probe_failures,
@@ -206,6 +214,7 @@ async def _run(arguments: argparse.Namespace) -> int:
                 arguments.host,
                 mcp_port=arguments.mcp_port if arguments.with_mcp else None,
                 max_sessions=arguments.max_sessions,
+                warm_sessions=arguments.warm_sessions,
             )
             print(json.dumps({"installed": [str(item) for item in installed]}, indent=2))
             return 0
@@ -249,19 +258,22 @@ async def _run(arguments: argparse.Namespace) -> int:
         result = await call_gateway(arguments.socket, "shutdown", timeout=10.0)
         print(json.dumps(result, separators=(",", ":")))
         return 0
-    if arguments.operation == "exec":
-        result = await execute_via_gateway(
-            arguments.socket,
-            _remote_command(arguments.command),
-            stdin=b"" if arguments.no_stdin else _read_stdin(),
-            timeout=arguments.timeout,
-            retry_safe=arguments.retry_safe,
-        )
-        sys.stdout.write(str(result["stdout"]))
-        sys.stderr.write(str(result["stderr"]))
-        if result.get("stdout_truncated") or result.get("stderr_truncated"):
+    if arguments.operation in {"exec", "batch"}:
+        client = PazuzuClient(arguments.socket)
+        if arguments.operation == "batch":
+            output = await client.batch(arguments.commands, timeout=arguments.timeout)
+        else:
+            run = client.read if arguments.retry_safe else client.run
+            output = await run(
+                _remote_command(arguments.command),
+                stdin=b"" if arguments.no_stdin else _read_stdin(),
+                timeout=arguments.timeout,
+            )
+        sys.stdout.write(output.stdout)
+        sys.stderr.write(output.stderr)
+        if output.stdout_truncated or output.stderr_truncated:
             print("pazuzu: remote output was truncated", file=sys.stderr)
-        return int(result["exit_code"])
+        return output.exit_code
     if arguments.operation == "shell":
         require_interactive_terminal()
 

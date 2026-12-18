@@ -155,7 +155,8 @@ def _stop_detached_master(host: str | None) -> None:
 
 
 def install_services(
-    host: str, *, mcp_port: int | None = None, max_sessions: int | None = None
+    host: str, *, mcp_port: int | None = None, max_sessions: int | None = None,
+    warm_sessions: int = 0,
 ) -> list[Path]:
     """Install an auto-restarting gateway and optional MCP adapter."""
 
@@ -173,6 +174,12 @@ def install_services(
     ]
     if max_sessions is not None:
         gateway_arguments += ["--max-sessions", str(max_sessions)]
+    if warm_sessions:
+        if not 1 <= warm_sessions <= 2 or (
+            max_sessions is not None and warm_sessions + 2 > max_sessions
+        ):
+            raise ValueError("Allow room for one command and one probe beside the spares.")
+        gateway_arguments += ["--warm-sessions", str(warm_sessions)]
     installed = [_install(GATEWAY_LABEL, _plist(GATEWAY_LABEL, gateway_arguments, "gateway"))]
     if mcp_port is not None:
         mcp_arguments = [

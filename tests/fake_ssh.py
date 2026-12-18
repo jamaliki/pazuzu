@@ -191,20 +191,14 @@ def run_session(command: str) -> int:
         submitted = update_state(submit)
         print(f"{submitted['slurm_job_id']};fake-cluster")
         return 0
-    if command.startswith("squeue -h -j "):
-        current = read_state()
-        if current.get("slurm_state") in {"PENDING", "RUNNING"}:
-            print(
-                f"{current['slurm_job_id']}|{current['slurm_state']}|"
-                "00:01|02:00:00|gpu-1"
-            )
-            return 0
-        print("slurm_load_jobs error: Invalid job id specified", file=sys.stderr)
-        return 1
-    if command.startswith("sacct -n -P -X -j "):
-        current = read_state()
-        if current.get("slurm_state"):
-            print(f"{current['slurm_job_id']}|{current['slurm_state']}|00:02|0:0")
+    if command.startswith("rows=$(squeue -h -j "):
+        if state.get("slurm_state") in {"PENDING", "RUNNING"}:
+            print("squeue")
+            print(f"{state['slurm_job_id']}|{state['slurm_state']}|00:01|02:00:00|gpu-1")
+        else:
+            print("sacct 0")
+            if state.get("slurm_job_id"):
+                print(f"{state['slurm_job_id']}|{state['slurm_state']}|00:05|0:0")
         return 0
     if command.startswith("scancel -- "):
         update_state(lambda current: current.update(slurm_state="CANCELLED"))

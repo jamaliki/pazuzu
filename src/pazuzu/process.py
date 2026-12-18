@@ -48,10 +48,23 @@ async def _feed_stdin(writer: asyncio.StreamWriter | None, content: bytes) -> No
 async def stop_process(process: asyncio.subprocess.Process) -> None:
     """Terminate a process group, escalating after two seconds."""
 
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+    # OpenSSH passes descriptors to its master. Waiting for EOF from that
+    # master can strand a slot long after the local SSH client exits. asyncio
+    # exposes the pipe handles on the transport only, not on Process.
+    for fd in (0, 1, 2):
+        pipe = process._transport.get_pipe_transport(fd)
+        if pipe is not None and (
+            not pipe.is_closing() or (fd == 0 and pipe.get_write_buffer_size())
+        ):
+            if fd == 0:
+                pipe.abort()
+            else:
+                pipe.close()
     if process.returncode is not None:
         return
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
     try:
         await asyncio.wait_for(process.wait(), 2.0)
     except TimeoutError:
@@ -76,6 +89,14 @@ async def run_process(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    return await finish_process(process, stdin=stdin, timeout=timeout, output_limit=output_limit)
+
+
+async def finish_process(
+    process: asyncio.subprocess.Process, *, stdin: bytes, timeout: float, output_limit: int
+) -> ProcessResult:
+    """Send input once and collect bounded output from a new or prepared process."""
+
     readers = (
         asyncio.create_task(_read_bounded(process.stdout, output_limit)),
         asyncio.create_task(_read_bounded(process.stderr, output_limit)),
@@ -87,10 +108,12 @@ async def run_process(
             stdout, stderr = await asyncio.gather(*readers)
             await feeder
     except (TimeoutError, asyncio.CancelledError):
+        for task in (*readers, feeder):
+            task.cancel()
         await stop_process(process)
         await asyncio.gather(*readers, feeder, return_exceptions=True)
         raise
     return ProcessResult(process.returncode, stdout[0], stderr[0], stdout[1], stderr[1])
 
 
-__all__ = ["ProcessResult", "run_process", "stop_process"]
+__all__ = ["ProcessResult", "finish_process", "run_process", "stop_process"]

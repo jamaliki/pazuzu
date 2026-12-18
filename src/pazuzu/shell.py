@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TextIO, TypeVar
 
 from .errors import ConnectionUnavailable, PazuzuError, ProtocolError
-from .transport import SshAttachment
+from .transport import CLIENT_CONFIG, SshAttachment
 
 SESSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 TMUX_REQUIRED_MESSAGE = "pazuzu shell requires tmux on the remote host"
@@ -91,6 +91,7 @@ def shell_argv(attachment: SshAttachment, session: str) -> list[str]:
 
     return [
         attachment.ssh_binary,
+        *CLIENT_CONFIG,
         "-tt",
         "-S",
         str(attachment.control_path),

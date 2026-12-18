@@ -56,6 +56,16 @@ class PazuzuClient:
 
         return await self._execute(command, stdin=stdin, timeout=timeout, retry_safe=False)
 
+    async def batch(self, commands: Sequence[str], *, timeout: float = 120.0) -> CommandResult:
+        """Run a group once in order, with separate shells and combined output."""
+
+        if isinstance(commands, (str, bytes)) or not 1 <= len(commands) <= 32:
+            raise ValueError("Pass a list of 1 to 32 commands.")
+        if any(not isinstance(c, str) or not c.strip() or "\x00" in c for c in commands):
+            raise ValueError("Each command must contain text and no NUL bytes.")
+        group = " && ".join(f'"${{SHELL:-/bin/sh}}" -c {shlex.quote(c)}' for c in commands)
+        return await self.run(group, timeout=timeout)
+
     async def read(
         self,
         command: str,
@@ -113,23 +123,28 @@ class PazuzuClient:
         """Return compact live or accounting status for one Slurm job."""
 
         job_id = validate_job_id(job_id)
-        queued = await self.read(
-            f"squeue -h -j {job_id} -o '%i|%T|%M|%l|%R'", timeout=30.0
-        )
-        if queued.exit_code == 0:
-            status = parse_squeue(job_id, queued.stdout)
-            if status is not None:
-                return status
-
-        accounted = await self.read(
-            f"sacct -n -P -X -j {job_id} --format=JobIDRaw,State,Elapsed,ExitCode",
+        # Only query accounting if the job has left the queue. Both lookups
+        # use one SSH channel and retain their own error status.
+        result = await self.read(
+            f"rows=$(squeue -h -j {job_id} -o '%i|%T|%M|%l|%R'); rc=$?; "
+            'if [ "$rc" -eq 0 ] && [ -n "$rows" ]; then '
+            'printf "squeue\\n%s\\n" "$rows"; else '
+            'printf "sacct %s\\n" "$rc"; '
+            f"sacct -n -P -X -j {job_id} --format=JobIDRaw,State,Elapsed,ExitCode; fi",
             timeout=30.0,
         )
-        self._require_success(accounted, "sacct")
-        status = parse_sacct(job_id, accounted.stdout)
+        source, _, rows = result.stdout.partition("\n")
+        self._require_success(result, "sacct" if source.startswith("sacct ") else "squeue")
+        if source == "squeue":
+            status = parse_squeue(job_id, rows)
+        elif source.startswith("sacct "):
+            status = parse_sacct(job_id, rows)
+            if status is None and source != "sacct 0":
+                raise PazuzuError(f"squeue failed: {result.stderr.strip()}")
+        else:
+            raise PazuzuError("The job status reply had no source.")
         if status is not None:
             return status
-        self._require_success(queued, "squeue")
         return SlurmStatus(job_id=job_id, state="UNKNOWN", source="none")
 
     async def cancel_slurm(self, job_id: str) -> CommandResult:

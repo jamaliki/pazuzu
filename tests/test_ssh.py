@@ -415,6 +415,63 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([], order)
 
+    async def test_command_deadline_does_not_cancel_sign_in(self) -> None:
+        supervisor = self.supervisor()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def sign_in() -> None:
+            started.set()
+            await release.wait()
+
+        with (
+            mock.patch.object(supervisor.transport, "start_master", side_effect=sign_in) as start,
+            mock.patch.object(supervisor.transport, "session") as session,
+        ):
+            login = asyncio.create_task(supervisor.reconnect(force=True))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                with self.assertRaisesRegex(CommandTimedOut, "before the command could start"):
+                    await asyncio.wait_for(supervisor.execute("late", timeout=0.1), 1)
+                self.assertFalse(login.done())
+                self.assertEqual(0, (await supervisor.health())["operations_active"])
+            finally:
+                release.set()
+                self.assertEqual(1, (await login)["generation"])
+            start.assert_awaited_once()
+            session.assert_not_awaited()
+
+    async def test_reconnect_and_attachment_use_the_startup_probe_once(self) -> None:
+        for operation in ("reconnect", "connection_attachment"):
+            with self.subTest(operation=operation):
+                self.update_state(events=[])
+                supervisor = self.supervisor()
+                try:
+                    await getattr(supervisor, operation)()
+                    await getattr(supervisor, operation)()
+                finally:
+                    await supervisor.close()
+                sessions = [e[1] for e in self.read_state()["events"] if e[0] == "session"]
+                self.assertEqual(["true", "true"], sessions)
+
+    async def test_failure_during_repair_does_not_replace_the_new_master(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def sign_in() -> None:
+            started.set()
+            await release.wait()
+
+        with self.mocked_master([MASTER_FAILED]) as supervisor:
+            supervisor.transport.start_master.side_effect = sign_in
+            first = asyncio.create_task(supervisor._check(1))
+            await asyncio.wait_for(started.wait(), 1)
+            second = asyncio.create_task(supervisor._check(1))
+            await asyncio.sleep(0)
+            release.set()
+            outcomes = await asyncio.wait_for(asyncio.gather(first, second), 1)
+            self.assertEqual(["replaced", "replaced"], outcomes)
+            supervisor.transport.start_master.assert_awaited_once()
+            self.assertEqual(2, supervisor._generation)
+
     async def test_a_late_check_from_an_old_generation_does_not_probe(self) -> None:
         with self.mocked_master(CommandTimedOut("probe timed out")) as supervisor:
             supervisor._generation = 2
@@ -1165,6 +1222,20 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, state["master_starts"], state.get("events"))
         self.assertEqual("connected", health["connection"])
         self.assertTrue(health["session_healthy"])
+
+    async def test_idle_gateway_recovers_an_exited_master_before_the_next_probe(self) -> None:
+        supervisor = self.supervisor(probe_interval=60)
+        try:
+            await supervisor.execute("first")
+            await supervisor.start()
+            await asyncio.sleep(0)
+            os.kill(int(self.read_state()["master_pid"]), signal.SIGKILL)
+            async with asyncio.timeout(4):
+                while (await supervisor.health())["generation"] == 1:
+                    await asyncio.sleep(0.02)
+            self.assertEqual(2, self.read_state()["master_starts"])
+        finally:
+            await supervisor.close()
 
     async def test_master_process_death_is_recovered_on_the_next_command(self) -> None:
         supervisor = self.supervisor()

@@ -16,6 +16,7 @@ from .lease import SessionLeasePool
 from .process import ProcessResult
 from .transfer import copy_argv, rsync_argv, run_transfer
 from .transport import OpenSshTransport, SshAttachment, SshSettings, _untrusted_line
+from .warm import WarmPool
 
 AUTH_MARKERS = (
     "authentication failed",
@@ -84,8 +85,9 @@ class _SessionSlots:
     operations start in the order they arrived instead of racing each other.
     """
 
-    def __init__(self, pool: SessionLeasePool) -> None:
+    def __init__(self, pool: SessionLeasePool, warm: WarmPool) -> None:
         self._pool = pool
+        self.warm = warm
         self._head = asyncio.Lock()
         self.active = 0
         self.waiting = 0
@@ -97,7 +99,11 @@ class _SessionSlots:
         self.waiting += 1
         try:
             async with asyncio.timeout(timeout), self._head:
-                lease = await self._pool.acquire_async()
+                try:
+                    lease = self._pool.acquire(timeout=0)
+                except TimeoutError:
+                    self.warm.yield_capacity()
+                    lease = await self._pool.acquire_async()
         except TimeoutError as exc:
             raise CommandTimedOut(
                 f"no SSH session became free within {timeout:g}s; "
@@ -132,7 +138,8 @@ class OpenSshSupervisor:
         self.transport = OpenSshTransport(settings)
         self._repair_lock = asyncio.Lock()
         self._master_start: asyncio.Task[None] | None = None
-        self._slots = _SessionSlots(self.transport.budget.operations())
+        self._warm = WarmPool(self.transport)
+        self._slots = _SessionSlots(self.transport.budget.operations(), self._warm)
         self._probe_flight: tuple[int, asyncio.Task[str]] | None = None
         # Counts every attempt to adopt or replace a master, including failed
         # ones, so a check can tell that another caller already acted.
@@ -227,7 +234,7 @@ class OpenSshSupervisor:
             if force:
                 await self._connect(force=True)
             else:
-                await self._check(await self._ensure_connected(respect_backoff=False))
+                await self._ensure_probed(respect_backoff=False)
         finally:
             self._wake.set()
         return await self.health(probe=False)
@@ -235,8 +242,7 @@ class OpenSshSupervisor:
     async def connection_attachment(self) -> SshAttachment:
         """Return a probed snapshot for a direct client of the current master."""
 
-        await self._ensure_connected()
-        await self._repair_if_broken(self._generation)
+        await self._ensure_probed()
         return self._attachment(self._generation)
 
     async def transfer(
@@ -313,6 +319,10 @@ class OpenSshSupervisor:
             "operations_active": self._slots.active,
             "operations_waiting": self._slots.waiting,
             "transfers_active": self._transfers,
+            "warm_sessions": self.settings.warm_sessions,
+            "warm_ready": len(self._warm.ready),
+            "warm_hits": self._warm.hits,
+            "warm_failures": self._warm.failures,
         }
 
     def _attachment(self, generation: int) -> SshAttachment:
@@ -331,22 +341,50 @@ class OpenSshSupervisor:
         the client's own deadline, so the command gets only what remains.
         """
 
-        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         async with self._slots.hold(timeout):
-            generation = await self._ensure_connected()
-            remaining = timeout - (time.monotonic() - started)
+            expired = f"the {timeout:g}s deadline passed before the command could start"
+            try:
+                async with asyncio.timeout_at(deadline):
+                    generation = await self._ensure_connected()
+            except TimeoutError as exc:
+                raise CommandTimedOut(expired) from exc
+            remaining = deadline - loop.time()
             if remaining < 0.1:
-                raise CommandTimedOut(
-                    f"the {timeout:g}s deadline passed before the command could start"
-                )
+                raise CommandTimedOut(expired)
             yield generation, remaining
 
     async def _run_session(
         self, command: str, stdin: bytes, timeout: float
     ) -> tuple[ProcessResult, int]:
+        if (
+            self._warm.ready and self._state == "connected" and not self._probe_failures
+            and not self._slots.waiting and not self.transport.master_exited()
+        ):
+            channel = self._warm.take()
+            if channel is not None:
+                generation = self._generation
+                self._slots.active += 1
+                self._warm.fill()
+                try:
+                    result = await channel.run(command, stdin, timeout, self.settings.max_output_bytes)
+                    return result, generation
+                finally:
+                    self._slots.active -= 1
+                    self._fill_spares()
         async with self._operation(timeout) as (generation, remaining):
+            self._fill_spares()
             result = await self.transport.session(command, stdin=stdin, timeout=remaining)
+        self._fill_spares()
         return result, generation
+
+    def _fill_spares(self) -> None:
+        if (
+            self._state == "connected" and not self._closed and not self._slots.waiting
+            and not self._probe_failures
+        ):
+            self._warm.fill()
 
     async def _maintain(self) -> None:
         while not self._closed:
@@ -366,7 +404,7 @@ class OpenSshSupervisor:
                 # reschedule from the new state instead of repeating its work.
                 continue
             try:
-                if self._state == "connected":
+                if self._state == "connected" and not self.transport.master_exited():
                     await self._repair_if_broken(self._generation)
                 else:
                     await self._connect(force=False)
@@ -386,28 +424,48 @@ class OpenSshSupervisor:
                 pending.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending
+        await self._warm.clear()
 
     async def _wait_for_wake(self, timeout: float) -> bool:
-        if self._wake.is_set():
-            self._wake.clear()
-            return True
-        try:
-            await asyncio.wait_for(self._wake.wait(), timeout)
-        except TimeoutError:
-            return False
+        deadline = time.monotonic() + timeout
+        while not self._wake.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._state == "connected":
+                if self.transport.master_exited():
+                    return False
+                remaining = min(remaining, 1.0)
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(remaining):
+                    await self._wake.wait()
         self._wake.clear()
         return True
 
+    async def _ensure_probed(self, *, respect_backoff: bool = True) -> None:
+        """Startup and adoption already probe each new generation."""
+
+        previous = self._generation
+        generation = await self._ensure_connected(respect_backoff=respect_backoff)
+        if generation == previous:
+            await self._check(generation)
+
     async def _ensure_connected(self, *, respect_backoff: bool = True) -> int:
-        if self._state == "connected" and await self.transport.master_alive():
-            return self._generation
+        if self._state == "connected":
+            alive = await self.transport.master_alive()
+            # Another caller can start a repair during the local check.
+            if alive and self._state == "connected":
+                return self._generation
         await self._connect(force=False, respect_backoff=respect_backoff)
         return self._generation
 
     async def _connect(self, *, force: bool, respect_backoff: bool = True) -> None:
+        generation = self._generation
         async with self._repair_lock:
             if self._master_start is not None and not self._master_start.done():
                 await asyncio.shield(self._master_start)
+                return
+            if generation != self._generation and self._state == "connected":
                 return
             if force:
                 reason = "forced reconnect"
@@ -445,6 +503,7 @@ class OpenSshSupervisor:
         self._repair_epoch += 1
         self._state = "reconnecting"
         old_generation, started = self._generation, time.monotonic()
+        await self._warm.clear()
         await self.transport.stop_master()
         errors: list[str] = []
         for attempt in range(self.settings.connection_attempts):
@@ -531,7 +590,9 @@ class OpenSshSupervisor:
         if outcome == "ok" and epoch == self._repair_epoch:
             return "healthy"
         async with self._repair_lock:
-            if epoch != self._repair_epoch:
+            # A command can fail after repair starts, so its check can share
+            # the repair's epoch even though the command used the old master.
+            if epoch != self._repair_epoch or failed_generation != self._generation:
                 if self._state == "connected":
                     return "replaced"
                 raise ConnectionUnavailable(self._unavailable_message())
@@ -628,6 +689,7 @@ class OpenSshSupervisor:
         self._probe_failures = 0
         self._failed_probes = 0
         self._last_probe = None
+        self._fill_spares()
 
     def _record_failure(self, detail: str) -> None:
         self._state = classify_connection_failure(detail)
@@ -639,6 +701,8 @@ class OpenSshSupervisor:
             if self._state == "authentication_required"
             else time.monotonic() + _bounded_backoff(self._failures)
         )
+        # A foreground attempt may have failed while maintenance awaited a probe.
+        self._wake.set()
 
     def _automatic_repair_blocked(self) -> bool:
         return self._state == "authentication_required" or time.monotonic() < self._next_attempt

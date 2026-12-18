@@ -208,12 +208,15 @@ class SshSettings:
     connection_attempts: int = 2
     max_sessions: int = DEFAULT_MAX_SESSIONS
     max_output_bytes: int = 1024 * 1024
+    warm_sessions: int = 0
 
     def validate(self) -> None:
         if not self.host:
             raise ValueError("SSH host must not be empty")
         if not 2 <= self.max_sessions <= 64:
             raise ValueError("max_sessions must be between 2 and 64")
+        if not 0 <= self.warm_sessions <= min(2, self.max_sessions - 2):
+            raise ValueError("Reserve room for a probe and an ordinary command beside 0-2 spares.")
         if not 1 <= self.connection_attempts <= 5:
             raise ValueError("connection_attempts must be between 1 and 5")
         if not 1 <= self.probe_failures <= 10:
@@ -341,6 +344,13 @@ class OpenSshTransport:
 
         return await self._control_answer() is True
 
+    def master_exited(self) -> bool:
+        """Check for local loss between probes without starting another SSH client."""
+
+        if self._master is not None:
+            return self._master.poll() is not None
+        return not self.settings.control_path.exists()
+
     async def master_alive(self) -> bool:
         """Whether the master answers, or might and its process still runs.
 
@@ -427,12 +437,10 @@ class OpenSshTransport:
                 break
         return outcome
 
-    async def session(
-        self, command: str, *, stdin: bytes = b"", timeout: float
-    ) -> ProcessResult:
-        """Run one channel with direct SSH fallback explicitly disabled."""
+    def session_argv(self, command: str) -> list[str]:
+        """Build a command that can use only this gateway's master."""
 
-        argv = [
+        return [
             self.settings.ssh_binary,
             *CLIENT_CONFIG,
             "-T",
@@ -447,9 +455,15 @@ class OpenSshTransport:
             self.settings.host,
             command,
         ]
+
+    async def session(
+        self, command: str, *, stdin: bytes = b"", timeout: float
+    ) -> ProcessResult:
+        """Run one channel with direct SSH fallback explicitly disabled."""
+
         try:
             return await run_process(
-                argv,
+                self.session_argv(command),
                 stdin=stdin,
                 timeout=timeout,
                 output_limit=self.settings.max_output_bytes,

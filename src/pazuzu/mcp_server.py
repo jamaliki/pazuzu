@@ -14,7 +14,8 @@ from .supervisor import CommandResult
 
 SERVER_INSTRUCTIONS = """\
 Pazuzu provides bounded access to one preconfigured SSH host. Call
-connection_health when orientation or diagnosis is needed. execute never
+connection_health for diagnosis or required site checks. Ordinary commands
+need no separate probe. Use execute_batch for related reads. execute never
 replays a command after an uncertain disconnect. Slurm submission and
 cancellation are also never replayed. Inspection and file-tail tools are
 read-only and may safely replay once after connection repair.
@@ -97,6 +98,20 @@ def create_server(
             raise ValueError("timeout_seconds must be between 0 and 600")
         result = await client.run(command, timeout=timeout_seconds)
         return _command_result(result)
+
+    @server.tool(name="execute_batch")
+    async def execute_batch(
+        commands: list[str], timeout_seconds: float = 120.0
+    ) -> dict[str, Any]:
+        """Run up to 32 related reads in separate shells on one SSH channel.
+
+        Output streams combine in order. The first error stops the batch.
+        Pazuzu never replays a batch.
+        """
+
+        if not 0 < timeout_seconds <= 600:
+            raise ValueError("timeout_seconds must be between 0 and 600")
+        return _command_result(await client.batch(commands, timeout=timeout_seconds))
 
     @server.tool(name="slurm_queue")
     async def slurm_queue() -> dict[str, Any]:

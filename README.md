@@ -250,6 +250,44 @@ parallel transfers raise throughput only until that connection is saturated.
 Several large files usually move faster as a few concurrent `pazuzu rsync`
 invocations than one after another.
 
+### Short commands on slow connections
+
+On hosts that use Bash for SSH commands, set `--warm-sessions 2` on
+`pazuzu serve` or `pazuzu service install` to prepare two single-use channels.
+The default is zero. A prepared channel holds an ordinary session lease.
+Pazuzu leaves space for a command and the health probe when it prepares
+spares. It gives up spare capacity when foreground work needs a slot.
+Unused channels expire after two minutes. The next command starts refilling
+the pool. Check `warm_ready`, `warm_hits` and `warm_failures` in `pazuzu status`.
+
+Each spare runs a fixed Bash command that reads one NUL-terminated command
+from stdin and replaces itself with a fresh Bash process. The rest of stdin
+goes to that process. SSH logs see the fixed command, so keep this option
+off where policy requires the command text in the SSH exec request. Startup
+files may run twice. If no spare is ready, Pazuzu opens a normal channel
+immediately. It never switches channels after sending input. If the remote
+shell fails to confirm receipt, Pazuzu reports uncertain execution.
+
+Use one client for repeated calls. Ordinary commands need no separate health
+probe. Use `health(probe=False)` for local state and `health(probe=True)` for
+diagnostics or required site checks. Each explicit probe opens a real session.
+
+```python
+from pazuzu import PazuzuClient
+
+async def inspect_host():
+    client = PazuzuClient()
+    first = await client.run("hostname")
+    details = await client.batch(["pwd", "uname -s"])
+    return first, details
+```
+
+For related reads, `pazuzu batch 'hostname' 'pwd' 'uname -s'` and the MCP
+`execute_batch` tool take up to 32 commands on one channel. Each runs in its
+own shell. They share a deadline and bounded stdout and stderr. The first
+nonzero exit stops the batch. Pazuzu never replays it. Job status checks
+use one channel for the queue lookup and any accounting lookup it needs.
+
 ### Interactive shell
 
 Attach a real terminal to a persistent remote `tmux` session through the same
@@ -274,9 +312,11 @@ while it is waiting to stop locally. Keep interactive work light on shared login
 hosts and submit computation through the site's scheduler.
 
 Pazuzu keeps its socket available when the network or authentication is down.
-OpenSSH probes the encrypted connection every 15 seconds, Pazuzu opens a real
-session once a minute, and a failed connection is retried with bounded backoff
-up to one minute. `pazuzu status --probe` distinguishes `connected`,
+OpenSSH probes the encrypted connection every 15 seconds. Pazuzu opens a real
+session once a minute. Between probes it checks the local master process once
+a second, or the control socket if it adopted the master. This lets it start
+repairs when SSH exits without sending more traffic. After a failed repair,
+Pazuzu waits up to one minute between retries. `pazuzu status --probe` distinguishes `connected`,
 `reconnecting`, `offline`, and `authentication_required`.
 If the SSH provider reports that sign-in is required or a browser sign-in is
 still pending when startup fails, Pazuzu waits for an explicit `pazuzu reconnect`.
@@ -315,7 +355,9 @@ sessions on the master by default, under OpenSSH's default server limit of ten;
 interactive shells use the remaining headroom. Commands and transfers run
 concurrently on independent channels, and a long transfer delays nothing except
 work queued behind a full budget. Queued work starts in arrival order, and its
-`--timeout` includes the wait. One session is reserved for health probes, so a
+`--timeout` includes the wait and connection setup. A command or transfer
+that times out during sign-in releases its slot without cancelling sign-in
+for other clients. One session is reserved for health probes, so a
 busy budget never looks like a broken connection, and bridges cannot take the
 last session left for commands. `pazuzu status` reports `operations_active`
 and `operations_waiting`. Change the budget with

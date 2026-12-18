@@ -59,13 +59,16 @@ class LaunchdTests(unittest.TestCase):
             mock.patch("pazuzu.launchd.default_state_dir", return_value=Path(state)),
             mock.patch("pazuzu.launchd.sys.platform", "darwin"),
         ):
-            gateway, mcp = launchd.install_services("example-host", mcp_port=8767, max_sessions=10)
+            gateway, mcp = launchd.install_services(
+                "example-host", mcp_port=8767, max_sessions=10, warm_sessions=2
+            )
 
         # Background jobs get LEDBAT congestion control on every socket.
         self.assertEqual("Standard", gateway["ProcessType"])
         self.assertEqual("Standard", mcp["ProcessType"])
         arguments = gateway["ProgramArguments"]
         self.assertEqual("10", arguments[arguments.index("--max-sessions") + 1])
+        self.assertEqual("2", arguments[arguments.index("--warm-sessions") + 1])
 
     @mock.patch("pazuzu.launchd._install", side_effect=lambda label, content: content)
     @mock.patch("pazuzu.launchd._executable", side_effect=lambda name: Path("/bin") / name)

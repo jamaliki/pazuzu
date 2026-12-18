@@ -333,6 +333,9 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, cancelled.exit_code)
         self.assertEqual("CANCELLED", terminal.state)
         self.assertTrue(terminal.terminal)
+        sessions = [e[1] for e in self.state()["events"] if e[0] == "session"]
+        self.assertEqual(2, sum("squeue -h" in c and "sacct -n" in c for c in sessions))
+        self.assertFalse(any(c.startswith("sacct -n") for c in sessions))
         script = self.state()["last_sbatch_script"]
         self.assertIn("#SBATCH --mem=32G", script)
         self.assertIn("#SBATCH --gres=gpu:1", script)

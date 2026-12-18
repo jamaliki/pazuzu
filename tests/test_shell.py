@@ -73,6 +73,7 @@ class ShellConstructionTests(unittest.TestCase):
 
         self.assertEqual("/usr/bin/ssh", arguments[0])
         self.assertIn("-tt", arguments)
+        self.assertEqual("/dev/null", arguments[arguments.index("-F") + 1])
         self.assertEqual("/private/ssh-1.ctl", arguments[arguments.index("-S") + 1])
         for option in (
             "ControlMaster=no",
