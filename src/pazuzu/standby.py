@@ -59,8 +59,13 @@ class Standby:
         spare, self._spare = self._spare, None
         if spare is None:
             return None
-        if await self._usable(spare):
-            return spare
+        try:
+            if await self._usable(spare):
+                return spare
+        except BaseException:
+            # Nobody else knows about it now, so a gateway that stops here must stop it.
+            await spare.stop_master()
+            raise
         await spare.stop_master()
         return None
 
@@ -112,6 +117,7 @@ class Standby:
             try:
                 await candidate.start_master()
             except (OSError, PazuzuError) as exc:
+                self._starting = None
                 failures += 1
                 shortest, longest = RETRY_SECONDS
                 signing_in = "browser" in str(exc).lower() or "login" in str(exc).lower()

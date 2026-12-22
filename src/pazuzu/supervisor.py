@@ -756,11 +756,16 @@ class OpenSshSupervisor:
 
     async def _replay_once(self, command: str, stdin: bytes, timeout: float) -> CommandResult:
         # Prepared channels may share the fault that made this replay necessary.
-        replay, generation = await self._run_session(command, stdin, timeout, prepared=False)
-        if replay.exit_code == 255 and await self._check(generation) != "healthy":
-            raise ConnectionUnavailable(
-                "the idempotent command lost its connection again after one replay"
-            )
+        try:
+            replay, generation = await self._run_session(command, stdin, timeout, prepared=False)
+            if replay.exit_code == 255 and await self._check(generation) != "healthy":
+                raise ConnectionUnavailable(
+                    "the idempotent command lost its connection again after one replay"
+                )
+        except PazuzuError as exc:
+            # Whatever became of the replay, the first attempt may have started.
+            exc.may_have_started = True
+            raise
         return self._command_result(replay, generation, replayed=True)
 
     def _record_connected(self) -> None:

@@ -236,7 +236,8 @@ class SshSettings:
             raise ValueError("SSH timeouts must be positive")
         if self.signin_timeout < 0:
             raise ValueError("signin_timeout must not be negative")
-        if len(os.fsencode(self.control_path)) > 100:
+        # A standby adds ten characters to the path.
+        if len(os.fsencode(self.control_path)) + 10 * self.standby > 100:
             raise ValueError("control socket path is too long; choose a path below 100 bytes")
 
 
@@ -262,10 +263,19 @@ class OpenSshTransport:
         )
         self._master_log_path = log_path
         self._master_log = log_path.open("ab")
+        # The thread starts SSH even if this task is cancelled, so wait for the
+        # process then. Without its handle nothing could ever stop it.
+        spawn = asyncio.create_task(
+            asyncio.to_thread(_spawn_master, self._master_argv(), self._master_log)
+        )
         try:
-            self._master = await asyncio.to_thread(
-                _spawn_master, self._master_argv(), self._master_log
-            )
+            self._master = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            with contextlib.suppress(OSError):
+                self._master = await spawn
+            await self._stop_owned_master()
+            self._release_master_state()
+            raise
         except OSError as exc:
             self._release_master_state()
             raise ConnectionUnavailable(f"could not launch OpenSSH master: {exc}") from exc

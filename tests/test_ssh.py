@@ -11,13 +11,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from pazuzu.cli import _parser
-from pazuzu.errors import CommandTimedOut, ConnectionUnavailable, UncertainExecution
+from pazuzu.errors import (
+    CommandNotStarted,
+    CommandTimedOut,
+    ConnectionUnavailable,
+    UncertainExecution,
+)
 from pazuzu.lease import SessionBudget, SessionLeasePool
 from pazuzu.process import ProcessResult
 from pazuzu.ssh import OpenSshSupervisor, SshSettings, classify_connection_failure
@@ -25,6 +31,7 @@ from pazuzu.transfer import rsync_argv
 from pazuzu.transport import (
     OpenSshTransport,
     SshAttachment,
+    _spawn_master,
     bridge_control_argv,
     bridge_session_argv,
 )
@@ -230,6 +237,23 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, result.connection_generation)
         state = self.read_state()
         self.assertEqual(2, state["master_starts"], state.get("events"))
+
+    async def test_a_replay_that_never_starts_still_reports_the_first_attempt(self) -> None:
+        supervisor = self.supervisor()
+        try:
+            await supervisor.execute("first")
+            run = supervisor._run_session
+            for error in (CommandNotStarted("no session"), ConnectionUnavailable("offline")):
+                self.update_state(fail_next=True)
+                first = await run("read-only", b"", 5)
+                with (
+                    mock.patch.object(supervisor, "_run_session", side_effect=[first, error]),
+                    self.assertRaises(type(error)) as raised,
+                ):
+                    await supervisor.execute("read-only", retry_safe=True)
+                self.assertTrue(raised.exception.may_have_started)
+        finally:
+            await supervisor.close()
 
     async def test_unsafe_command_is_not_replayed_but_connection_recovers(self) -> None:
         supervisor = self.supervisor()
@@ -728,8 +752,9 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             async with self.transfer_in_flight(supervisor):
                 with self.assertRaisesRegex(UncertainExecution, "not replayed"):
                     await supervisor.execute("sbatch job.sh")
-                with self.assertRaisesRegex(ConnectionUnavailable, "after one replay"):
+                with self.assertRaisesRegex(ConnectionUnavailable, "after one replay") as lost:
                     await supervisor.execute("squeue --me", retry_safe=True)
+        self.assertTrue(lost.exception.may_have_started)
 
         self.assertEqual(
             ["sbatch job.sh", "true", "squeue --me", "true", "squeue --me", "true"], commands
@@ -1330,6 +1355,75 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("ran:again\n", (await successor.execute("again")).stdout)
             finally:
                 await successor.close()
+
+    async def test_a_gateway_that_stops_while_checking_the_standby_stops_it_too(self) -> None:
+        with mock.patch("pazuzu.standby.CHECK_SECONDS", 0.05):
+            supervisor = self.supervisor(standby=True)
+            await supervisor.start()
+            await supervisor.execute("whoami")
+            await self.wait_for_standby(supervisor)
+            spare = supervisor._standby._spare._master
+            checking = asyncio.Event()
+
+            async def hang(_spare: object) -> bool:
+                checking.set()
+                await asyncio.Event().wait()
+                return True
+
+            with mock.patch.object(supervisor._standby, "_usable", hang):
+                supervisor.transport._master.kill()
+                supervisor.transport._master.wait()
+                pending = asyncio.create_task(supervisor.execute("again"))
+                await asyncio.wait_for(checking.wait(), 8)
+                await supervisor.close()
+            await asyncio.gather(pending, return_exceptions=True)
+        self.assertIsNotNone(spare.poll())
+
+    async def test_a_start_cancelled_while_ssh_is_spawned_leaves_no_process(self) -> None:
+        spawned: list[subprocess.Popen[bytes]] = []
+        entered, release = threading.Event(), threading.Event()
+
+        def spawn(*arguments: object) -> subprocess.Popen[bytes]:
+            entered.set()
+            release.wait(8)
+            spawned.append(_spawn_master(*arguments))
+            return spawned[-1]
+
+        transport = self.supervisor().transport
+        with mock.patch("pazuzu.transport._spawn_master", spawn):
+            start = asyncio.create_task(transport.start_master())
+            await asyncio.to_thread(entered.wait, 8)
+            start.cancel()
+            await asyncio.sleep(0.05)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await start
+            async with asyncio.timeout(8):
+                while not spawned:
+                    await asyncio.sleep(0.02)
+        self.addCleanup(spawned[0].kill)
+        self.assertIsNotNone(spawned[0].poll())
+
+    async def test_a_standby_that_cannot_sign_in_reports_missing_while_it_waits(self) -> None:
+        with mock.patch("pazuzu.standby.CHECK_SECONDS", 0.05):
+            supervisor = self.supervisor(standby=True)
+            with mock.patch(
+                "pazuzu.standby.OpenSshTransport.start_master",
+                side_effect=ConnectionUnavailable("refused"),
+            ) as attempt:
+                supervisor._state = "connected"
+                supervisor._standby.start()
+                async with asyncio.timeout(8):
+                    while not attempt.called:
+                        await asyncio.sleep(0.02)
+                self.assertEqual("missing", supervisor._standby.state)
+                await supervisor.close()
+
+    def test_a_standby_needs_room_for_its_longer_control_path(self) -> None:
+        path = Path("/" + "x" * 94)
+        SshSettings("host", path).validate()
+        with self.assertRaisesRegex(ValueError, "too long"):
+            SshSettings("host", path, standby=True).validate()
 
     async def wait_for_standby(self, supervisor: OpenSshSupervisor) -> None:
         async with asyncio.timeout(8):
