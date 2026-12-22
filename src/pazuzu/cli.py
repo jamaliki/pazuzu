@@ -59,6 +59,7 @@ def _parser() -> argparse.ArgumentParser:
     actions = codex.add_subparsers(dest="action", required=True)
     up = actions.add_parser("up", help="reuse or request one CPU job and manage its Mac relay")
     up.add_argument("--hours", type=int, required=True, help="whole hours for a new job only")
+    up.add_argument("--memory-gb", type=int, default=2, help="GiB for a new job only (default: 2)")
     up.add_argument("--partition", default="cpu")
     up.add_argument("--python", help="absolute remote uv Python path (defaults to last relay)")
     start = actions.add_parser("start", help="request one CPU worker")
@@ -252,7 +253,8 @@ async def _run(arguments: argparse.Namespace) -> int:
         if arguments.action == "up":
             from .codex import up
 
-            result = await up(client, arguments.hours, arguments.partition, arguments.python)
+            result = await up(client, arguments.hours, arguments.partition, arguments.python,
+                              memory_gb=arguments.memory_gb)
             print(json.dumps(result, indent=2))
             return 0
         if arguments.action in {"manage", "serve"}:

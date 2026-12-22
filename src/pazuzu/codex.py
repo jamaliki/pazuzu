@@ -62,7 +62,7 @@ async def start_session(client: PazuzuClient, partition: str, limit: str) -> Slu
     return await _submit(client, partition, limit)
 
 
-async def _submit(client: PazuzuClient, partition: str, limit: str) -> SlurmHandle:
+async def _submit(client: PazuzuClient, partition: str, limit: str, memory_gb: int = 2) -> SlurmHandle:
     home = await client.read('printf "%s" "$HOME"', timeout=30)
     if home.exit_code or home.stdout_truncated or not re.fullmatch(r"/[\w./-]+", home.stdout):
         raise PazuzuError("Could not resolve the remote home directory.")
@@ -72,17 +72,21 @@ async def _submit(client: PazuzuClient, partition: str, limit: str) -> SlurmHand
         cwd=root,
         log_dir=root,
         argv=("/bin/bash", "-lc", SERVER),
-        resources=SlurmResources(memory_gb_per_node=2, time_limit=limit, partition=partition),
+        resources=SlurmResources(memory_gb_per_node=memory_gb, time_limit=limit, partition=partition),
     )
     return await client.submit_slurm(job)
 
 
-async def up(client: PazuzuClient, hours: int, partition: str, python: str | None) -> dict:
+async def up(
+    client: PazuzuClient, hours: int, partition: str, python: str | None, *, memory_gb: int = 2
+) -> dict:
     """Bind the local relay to one job without renewing an existing allocation."""
     if sys.platform != "darwin" or client.socket_path != default_socket_path().resolve():
         raise PazuzuError("The Mac relay requires the default Pazuzu gateway.")
     if hours < 1:
         raise ValueError("Provide a positive number of hours.")
+    if memory_gb < 1:
+        raise ValueError("Provide a positive number of GiB.")
     python = python or launchd.codex_python()
     if not python or not Path(python).is_absolute():
         raise PazuzuError("Provide --python with the absolute remote uv Python path.")
@@ -106,7 +110,7 @@ async def up(client: PazuzuClient, hours: int, partition: str, python: str | Non
         if current:
             job_id = current["job_id"]
         else:
-            handle = await _submit(client, partition, f"{hours:02d}:00:00")
+            handle = await _submit(client, partition, f"{hours:02d}:00:00", memory_gb)
             job_id = handle.job_id
         try:
             agent = launchd.install_codex(job_id, python)

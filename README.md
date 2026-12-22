@@ -543,9 +543,12 @@ pazuzu codex status
 pazuzu service status
 ```
 
-`up` reuses one pending or running Codex job without changing its deadline.
+`up` reuses one pending or running Codex job without changing its deadline or memory.
 With no job, it requests one CPU and 2 GiB for the stated hours on partition
-`cpu`. Override the partition with `--partition`. The relay uses the previous
+`cpu`. Use `--memory-gb 16` to request 16 GiB for a new session. Keep this worker
+for the Codex service, scheduler queries and bounded log reads. Submit memory-heavy
+tests, data processing, checkpoint analysis and training as separate jobs.
+Override the partition with `--partition`. The relay uses the previous
 LaunchAgent's remote Python path. Supply `--python "$REMOTE_PYTHON"` if
 you have no saved agent or the path changed.
 

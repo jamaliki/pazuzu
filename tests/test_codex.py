@@ -45,9 +45,27 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
         install = self.prepare_up()
         for row in ("42|PENDING|", "42|RUNNING|cpu-1"):
             self.client.read.side_effect = [reply(row), reply("")]
-            result = await codex.up(self.client, 8, "cpu", None)
+            result = await codex.up(self.client, 120, "cpu", None, memory_gb=16)
             self.assertTrue(result["reused"])
             install.assert_called_with("42", "/uv/python")
+        self.client.submit_slurm.assert_not_awaited()
+
+    async def test_up_requests_memory_for_one_cpu_worker(self):
+        self.prepare_up()
+        args = _parser().parse_args(["codex", "up", "--hours", "120", "--memory-gb", "16"])
+        self.client.read.side_effect = [reply(""), reply(""), reply("/home/user")]
+        self.client.submit_slurm.return_value = SimpleNamespace(job_id="123")
+        await codex.up(self.client, args.hours, args.partition, args.python, memory_gb=args.memory_gb)
+        self.client.submit_slurm.assert_awaited_once()
+        job = self.client.submit_slurm.await_args.args[0]
+        self.assertEqual(job.resources, codex.SlurmResources(16, "120:00:00", partition="cpu"))
+
+    async def test_up_rejects_nonpositive_memory_before_reuse_or_submission(self):
+        self.prepare_up()
+        for memory in (0, -1):
+            with self.assertRaisesRegex(ValueError, "GiB"):
+                await codex.up(self.client, 120, "cpu", None, memory_gb=memory)
+        self.client.read.assert_not_awaited()
         self.client.submit_slurm.assert_not_awaited()
 
     async def test_up_submits_once_and_reports_failed_agent(self):
