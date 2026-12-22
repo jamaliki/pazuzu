@@ -30,7 +30,7 @@ from .transport import (
     _untrusted_line,
 )
 from .wake import NetworkWatch
-from .warm import WarmPool
+from .warm import WarmPool, stop_after
 
 AUTH_MARKERS = (
     "authentication failed",
@@ -222,6 +222,9 @@ class OpenSshSupervisor:
     ) -> CommandResult:
         """Execute once, replaying only an explicitly idempotent operation.
 
+        Such an operation may also be stopped on the host after its deadline.
+        Any other command keeps running there, because it may be half done.
+
         ``timeout`` covers waiting for a free session, connection setup, and
         the command itself.
         """
@@ -230,6 +233,8 @@ class OpenSshSupervisor:
             raise ValueError("remote command must be a non-empty string without NUL bytes")
         if timeout <= 0:
             raise ValueError("command timeout must be positive")
+        if retry_safe and self._warm.bash:
+            command = stop_after(command, timeout)
         generation = self._generation
         try:
             result, generation = await self._run_session(command, stdin, timeout)

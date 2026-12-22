@@ -125,7 +125,8 @@ def _parser() -> argparse.ArgumentParser:
     execute.add_argument(
         "--retry-safe",
         action="store_true",
-        help="allow one replay after repair; only for idempotent operations",
+        help="allow one replay after repair, and stop the remote command after its deadline; "
+        "only for idempotent operations",
     )
     execute.add_argument(
         "-n",

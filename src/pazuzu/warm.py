@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import time
 from dataclasses import dataclass
 
@@ -24,6 +25,28 @@ PREPARE = (
     'exec "$BASH" -c -- "$pazuzu_command"'
 )
 IDLE_SECONDS = 120
+# Pazuzu reports its own deadline first; the remote end follows this much later.
+STOP_GRACE_SECONDS = 5
+
+
+def stop_after(command: str, timeout: float) -> str:
+    """Have the remote shell end ``command`` once its caller has given up on it.
+
+    Closing an SSH channel does not stop the command behind it. The watchdog
+    waits for the command's shell to exit and signals the process group only
+    when ``timeout`` reports 124, so a host without these GNU tools runs the
+    command unwatched. It is detached twice: a bare ``wait`` in the command
+    does not see it, and it holds none of the channel's pipes. ``sshd`` starts
+    each command as the leader of its own process group, so ``$$`` names it. The
+    final signal names the leader first, before it can start another child.
+    """
+
+    limit = math.ceil(timeout) + STOP_GRACE_SECONDS
+    return (
+        f"( ( timeout {limit} tail --pid=$$ -f /dev/null; [ $? = 124 ] || exit; trap '' TERM; "
+        "kill -TERM -- -$$; sleep 2; kill -KILL -- $$ -$$ ) </dev/null >/dev/null 2>&1 & )\n"
+        f"{command}"
+    )
 
 
 @dataclass
@@ -62,6 +85,7 @@ class WarmPool:
         self.retry_after = 0.0
         self.hits = 0
         self.failures = 0
+        self.bash = False  # a channel has shown that the host runs commands with Bash
 
     def fill(self) -> None:
         """Prepare spares on demand. A quiet gateway stops opening new sessions."""
@@ -141,6 +165,7 @@ class WarmPool:
             async with asyncio.timeout(self.transport.settings.probe_timeout):
                 if await process.stdout.readexactly(len(READY)) != READY:
                     raise ValueError("The remote shell did not send the expected greeting.")
+            self.bash = True
             self.ready[claimed] = Channel(process, lease)
             deadline = time.monotonic() + IDLE_SECONDS
             while not claimed.is_set() and process.returncode is None:

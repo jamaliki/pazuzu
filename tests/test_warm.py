@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,7 +15,7 @@ from pazuzu.client import PazuzuClient
 from pazuzu.errors import CommandTimedOut, PazuzuError, UncertainExecution
 from pazuzu.process import ProcessResult, run_process
 from pazuzu.ssh import OpenSshSupervisor, SshSettings
-from pazuzu.warm import PREPARE
+from pazuzu.warm import PREPARE, stop_after
 
 
 class PipeTests(unittest.IsolatedAsyncioTestCase):
@@ -29,6 +32,48 @@ class PipeTests(unittest.IsolatedAsyncioTestCase):
                     [sys.executable, "-c", child], stdin=b"x" * 1048576,
                     timeout=0.15, output_limit=128,
                 )
+
+
+class StopTests(unittest.TestCase):
+    """Run the remote text in a local Bash. Stubs stand in for GNU ``timeout``."""
+
+    def run_guarded(self, command, timeout_stub=None, stdin=b""):
+        with tempfile.TemporaryDirectory() as folder:
+            if timeout_stub:
+                stub = Path(folder) / "timeout"
+                stub.write_text("#!/bin/sh\n" + timeout_stub)
+                stub.chmod(0o755)
+            tools = f"{folder}:/usr/bin:/bin" if timeout_stub else folder
+            started = time.monotonic()
+            done = subprocess.run(
+                ["/bin/bash", "-c", "--", stop_after(command, 0.1)], input=stdin,
+                capture_output=True, start_new_session=True, timeout=20,
+                env={"PATH": tools}, check=False,
+            )
+            return done, time.monotonic() - started
+
+    def test_an_expired_command_and_its_children_are_stopped(self):
+        expire = "/bin/sleep 0.3; exit 124"
+        for command in ("/bin/sleep 10", "/bin/sleep 10 & wait", "/bin/sleep 10 | /bin/cat"):
+            done, seconds = self.run_guarded(command, expire)
+            self.assertEqual(-signal.SIGTERM, done.returncode)
+            self.assertLess(seconds, 2)
+        done, seconds = self.run_guarded("trap '' TERM; /bin/sleep 10; /bin/sleep 10", expire)
+        self.assertEqual(-signal.SIGKILL, done.returncode)
+        self.assertLess(seconds, 8)
+
+    def test_a_command_is_untouched_by_a_missing_or_failing_watchdog(self):
+        # 127: no such tool. 1: a tail without --pid. 137: something killed the watchdog.
+        for stub in (None, "exit 1", "exit 137", "exit 0"):
+            done, _ = self.run_guarded(
+                'read -r line; echo "$line"; wait; /bin/sleep 0.2; exit 3', stub, b"input\n"
+            )
+            self.assertEqual((3, b"input\n", b""), (done.returncode, done.stdout, done.stderr))
+
+    def test_a_running_watchdog_does_not_hold_the_channel_or_a_bare_wait(self):
+        done, seconds = self.run_guarded("wait; echo done", "/bin/sleep 3; exit 0")
+        self.assertEqual((0, b"done\n"), (done.returncode, done.stdout))
+        self.assertLess(seconds, 2)
 
 
 class WarmTests(unittest.IsolatedAsyncioTestCase):
@@ -151,9 +196,24 @@ class WarmTests(unittest.IsolatedAsyncioTestCase):
                 channel.process.stdin.close()
                 await channel.process.wait()
         self.assertEqual(("value", True), (result.stdout, result.replayed))
-        self.assertEqual(
-            1, [call.args[0] for call in ordinary.await_args_list].count("cat value")
-        )
+        # Bash was confirmed, so the read carries its deadline to the host.
+        replays = [call.args[0] for call in ordinary.await_args_list if "cat value" in call.args[0]]
+        self.assertEqual([stop_after("cat value", 120.0)], replays)
+
+    async def test_only_an_idempotent_command_on_a_bash_host_is_stopped_remotely(self):
+        await self.ready()
+        sent = []
+
+        async def run(command, *_, **__):
+            sent.append(command)
+            return ProcessResult(0, b"", b"", False, False), 1
+
+        with mock.patch.object(self.s, "_run_session", side_effect=run):
+            await self.s.execute("sbatch job.sh", timeout=9)
+            await self.s.execute("ls", timeout=9, retry_safe=True)
+            self.pool.bash = False
+            await self.s.execute("ls", timeout=9, retry_safe=True)
+        self.assertEqual(["sbatch job.sh", stop_after("ls", 9), "ls"], sent)
 
     async def test_refused_greeting_does_not_block_an_ordinary_command(self):
         await self.pool.clear()

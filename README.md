@@ -410,6 +410,13 @@ old connection is unusable and creates a new generation. Use it only for reads
 or operations with their own stable idempotency key. Do not use it for raw
 `sbatch`, destructive commands, or any mutation that could be duplicated.
 
+A command that exceeds `--timeout` keeps running on the host, because closing an
+SSH channel does not stop it. With `--retry-safe`, Pazuzu also ends the remote
+process group about five seconds after the deadline, so an abandoned scan does
+not go on loading a login node. This needs `--warm-sessions`, which confirms that
+the host uses Bash, and GNU `timeout` and `tail` on the host. A command that is
+not marked `--retry-safe` is never stopped remotely: it may be half done.
+
 ## Python
 
 `PazuzuClient` uses the running gateway; it never owns another SSH connection.
