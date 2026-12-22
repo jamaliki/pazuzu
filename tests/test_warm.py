@@ -118,15 +118,42 @@ class WarmTests(unittest.IsolatedAsyncioTestCase):
             mock.patch("pazuzu.warm.finish_process", return_value=ProcessResult(
                 255, b"", b"lost", False, False
             )),
-            mock.patch.object(self.s.transport, "session") as ordinary,
+            mock.patch.object(self.s.transport, "session", return_value=ProcessResult(
+                0, b"", b"", False, False
+            )) as ordinary,
         ):
             try:
                 with self.assertRaises(UncertainExecution):
                     await self.s.execute("echo once")
-                ordinary.assert_not_awaited()
+                # Only the health probe may run after the lost command.
+                self.assertEqual(["true"], [call.args[0] for call in ordinary.await_args_list])
             finally:
                 channel.process.stdin.close()
                 await channel.process.wait()
+
+    async def test_unconfirmed_read_is_replayed_once_on_an_ordinary_channel(self):
+        await self.ready()
+        channel = next(iter(self.pool.ready.values()))
+
+        async def session(command, **_):
+            return ProcessResult(0, b"" if command == "true" else b"value", b"", False, False)
+
+        with (
+            mock.patch("pazuzu.warm.finish_process", return_value=ProcessResult(
+                255, b"", b"lost", False, False
+            )),
+            mock.patch.object(self.s.transport, "session", side_effect=session) as ordinary,
+            mock.patch.object(self.s.transport, "master_alive", return_value=True),
+        ):
+            try:
+                result = await self.s.execute("cat value", retry_safe=True)
+            finally:
+                channel.process.stdin.close()
+                await channel.process.wait()
+        self.assertEqual(("value", True), (result.stdout, result.replayed))
+        self.assertEqual(
+            1, [call.args[0] for call in ordinary.await_args_list].count("cat value")
+        )
 
     async def test_refused_greeting_does_not_block_an_ordinary_command(self):
         await self.pool.clear()

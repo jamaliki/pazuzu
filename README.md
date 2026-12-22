@@ -265,8 +265,14 @@ from stdin and replaces itself with a fresh Bash process. The rest of stdin
 goes to that process. SSH logs see the fixed command, so keep this option
 off where policy requires the command text in the SSH exec request. Startup
 files may run twice. If no spare is ready, Pazuzu opens a normal channel
-immediately. It never switches channels after sending input. If the remote
-shell fails to confirm receipt, Pazuzu reports uncertain execution.
+immediately. If the remote shell fails to confirm receipt, Pazuzu checks the
+connection. It then replays a `client.read` once on an ordinary channel and
+reports uncertain execution for anything else.
+
+Errors carry `may_have_started`. It is false for `ConnectionUnavailable`,
+`CommandNotStarted` and `GatewayUnavailable`, which mean that Pazuzu sent
+nothing, so the caller may submit the same work again. After any other error,
+check the remote state first.
 
 Use one client for repeated calls. Ordinary commands need no separate health
 probe. Use `health(probe=False)` for local state and `health(probe=True)` for
@@ -320,7 +326,27 @@ Pazuzu waits up to one minute between retries. `pazuzu status --probe` distingui
 `reconnecting`, `offline`, and `authentication_required`.
 If the SSH provider reports that sign-in is required or a browser sign-in is
 still pending when startup fails, Pazuzu waits for an explicit `pazuzu reconnect`.
-Set `pazuzu serve --connect-timeout` to give the initial sign-in more time.
+
+A handshake that stalls is abandoned after 60 seconds (`--connect-timeout`) and
+tried again. Once the provider's output shows that it waits for a person,
+`--signin-timeout` (300 seconds) applies instead. `pazuzu serve` and
+`pazuzu service install` accept both options.
+
+Pazuzu notices when the machine has slept and when its network address changes.
+It then probes the connection at once and replaces it if no session opens within
+10 seconds, instead of waiting for the keepalives to fail. While a transfer
+runs it keeps the ordinary rules. A network that returns also ends the wait
+before the next attempt, and a sleep during a handshake starts a new one.
+
+`--standby` keeps a second signed-in connection ready. When the first one is
+lost, Pazuzu checks that the second can open a session and moves the control
+socket to it, which takes one short remote command instead of a new sign-in.
+The log records `standby_used`. A standby cannot help when both connections fail
+together, for example after a change of network. It adds one login on the remote
+host, so ask before using it on a shared host with login limits. It never waits
+for a person: if the provider asks for a sign-in, Pazuzu tries again ten minutes
+later. `pazuzu status` reports `standby` as `ready`, `preparing`, `missing` or
+`off`.
 
 Login hosts can take tens of seconds to start a session while the connection
 itself is fine. Replacing the master then would drop every bridge and command

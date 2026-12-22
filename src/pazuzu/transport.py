@@ -19,6 +19,7 @@ from typing import Any
 from .errors import CommandTimedOut, ConnectionUnavailable
 from .lease import SessionBudget
 from .process import ProcessResult, run_process
+from .wake import SleepClock
 
 # OpenSSH servers default to MaxSessions 10.  Eight leaves room for two
 # interactive shells, which attach outside Pazuzu's budget.
@@ -35,6 +36,9 @@ SESSION_REFUSED = b"Session open refused by peer"
 # client's hello with the master, so a master too busy to answer in time looked
 # like a failed one.  Pazuzu's own deadlines bound every client instead.
 CLIENT_CONFIG = ("-F", "/dev/null")
+# What a provider's proxy prints while a person signs in. The wait then depends
+# on the person, so it gets its own, longer limit.
+SIGN_IN_MARKERS = ("waiting on browser", "waiting on existing login process")
 # How much of a failed probe's stderr is kept for `pazuzu status`.
 PROBE_DETAIL_CHARS = 300
 
@@ -194,7 +198,10 @@ class SshSettings:
     host: str
     control_path: Path
     ssh_binary: str = "/usr/bin/ssh"
+    # Limits the handshake alone. A stalled one is abandoned and tried again.
     connect_timeout: float = 60.0
+    # Replaces it once the provider waits for a person. Zero never waits.
+    signin_timeout: float = 300.0
     # A busy login host can take tens of seconds to start a session while the
     # encrypted connection itself is fine, so a probe gets generous time and a
     # live master is replaced only after several consecutive failures.
@@ -209,6 +216,8 @@ class SshSettings:
     max_sessions: int = DEFAULT_MAX_SESSIONS
     max_output_bytes: int = 1024 * 1024
     warm_sessions: int = 0
+    # Keep a second authenticated master ready to replace a lost one.
+    standby: bool = False
 
     def validate(self) -> None:
         if not self.host:
@@ -225,6 +234,8 @@ class SshSettings:
             self.connect_timeout, self.probe_timeout, self.probe_interval, self.control_timeout
         ) <= 0:
             raise ValueError("SSH timeouts must be positive")
+        if self.signin_timeout < 0:
+            raise ValueError("signin_timeout must not be negative")
         if len(os.fsencode(self.control_path)) > 100:
             raise ValueError("control socket path is too long; choose a path below 100 bytes")
 
@@ -232,14 +243,14 @@ class SshSettings:
 class OpenSshTransport:
     """Manage one foreground master without deciding retry policy."""
 
-    def __init__(self, settings: SshSettings) -> None:
+    def __init__(self, settings: SshSettings, budget: SessionBudget | None = None) -> None:
         settings.validate()
         self.settings = settings
         self._master: subprocess.Popen[bytes] | None = None
         self._master_log: Any | None = None
         self._master_log_path: Path | None = None
         self._start_count = 0
-        self.budget = SessionBudget(settings.control_path, settings.max_sessions)
+        self.budget = budget or SessionBudget(settings.control_path, settings.max_sessions)
 
     async def start_master(self) -> None:
         control_path = self.settings.control_path
@@ -325,6 +336,23 @@ class OpenSshTransport:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(timeout=1.0)
 
+    def take_over(self, spare: OpenSshTransport) -> None:
+        """Move another transport's live master to this control path.
+
+        Clients name only the path, so renaming the listening socket is enough
+        to send them to the new master.
+        """
+
+        process = spare._master
+        if process is None:
+            raise ConnectionUnavailable("the spare SSH master is gone")
+        _write_master_owner(self.settings.control_path, process.pid)
+        os.replace(spare.settings.control_path, self.settings.control_path)
+        self._master, spare._master = process, None
+        self._master_log, spare._master_log = spare._master_log, None
+        self._master_log_path, spare._master_log_path = spare._master_log_path, None
+        spare._release_master_state()
+
     def detach_master(self) -> None:
         """Leave the independent master alive for a replacement gateway."""
 
@@ -349,7 +377,12 @@ class OpenSshTransport:
 
         if self._master is not None:
             return self._master.poll() is not None
-        return not self.settings.control_path.exists()
+        # An adopted master that began as a spare removes its original socket
+        # when it exits, not this one, so ask for its process as well.
+        return not self.settings.control_path.exists() or (
+            _read_master_owner(self.settings.control_path) is not None
+            and not self._master_running()
+        )
 
     async def master_alive(self) -> bool:
         """Whether the master answers, or might and its process still runs.
@@ -394,7 +427,7 @@ class OpenSshTransport:
         except OSError:
             return False
 
-    async def probe(self) -> ProbeResult:
+    async def probe(self, timeout: float | None = None) -> ProbeResult:
         """Open one real session in the reserved probe slot.
 
         The outcome is ``ok``; ``slow`` when no session opened within the probe
@@ -405,7 +438,7 @@ class OpenSshTransport:
         tolerate.
         """
 
-        timeout = self.settings.probe_timeout
+        timeout = timeout or self.settings.probe_timeout
         try:
             lease = await self.budget.probes().acquire_async(timeout=timeout)
         except TimeoutError:
@@ -474,11 +507,18 @@ class OpenSshTransport:
             raise ConnectionUnavailable(f"could not launch OpenSSH: {exc}") from exc
 
     async def _wait_until_ready(self) -> None:
-        deadline = time.monotonic() + self.settings.connect_timeout + 5.0
+        started, clock = time.monotonic(), SleepClock()
+        limit, signing_in = self.settings.connect_timeout, False
         while not await self.control_check():
             self._raise_if_master_exited()
-            if time.monotonic() >= deadline:
+            if not signing_in and self._sign_in_pending():
+                signing_in = True
+                limit = self.settings.signin_timeout and max(limit, self.settings.signin_timeout)
+            if time.monotonic() - started >= limit:
                 raise ConnectionUnavailable(self._master_error("SSH master startup timed out"))
+            # The far side gave up long ago. A browser may still be waiting.
+            if clock.slept() and not signing_in:
+                raise ConnectionUnavailable("the machine slept during the SSH handshake")
             await asyncio.sleep(0.1)
         # The master has authenticated. A slow first session on a busy host is
         # retried instead of discarding the connection and authenticating again.
@@ -490,6 +530,10 @@ class OpenSshTransport:
             "busy": ": the server refused another session",
         }.get(outcome, "")
         raise ConnectionUnavailable(self._master_error(f"session probe failed{reason}"))
+
+    def _sign_in_pending(self) -> bool:
+        detail = self._master_error("").lower()
+        return any(marker in detail for marker in SIGN_IN_MARKERS)
 
     def _raise_if_master_exited(self) -> None:
         if self._master is not None and self._master.poll() is not None:
@@ -528,7 +572,8 @@ class OpenSshTransport:
             "-o",
             "ControlPersist=no",
             "-o",
-            f"ConnectTimeout={self.settings.connect_timeout:g}",
+            # Covers a sign-in too. `_wait_until_ready` ends a stalled handshake.
+            f"ConnectTimeout={max(self.settings.connect_timeout, self.settings.signin_timeout) + 5:g}",
             "-o",
             "ConnectionAttempts=1",
             "-o",
@@ -678,10 +723,19 @@ def _control_bridge(argv: list[str], *, required: bool) -> None:
         raise ConnectionUnavailable(detail or "could not register bridge forward")
 
 
-def _wait_for_retry(stop: threading.Event, delay: float) -> bool:
-    """Wait without delaying a requested bridge shutdown."""
+def _wait_for_retry(stop: threading.Event, delay: float, control_path: Path | None = None) -> bool:
+    """Wait without delaying a requested bridge shutdown.
 
-    return stop.wait(delay)
+    With no master there is nothing to retry, so wait for the gateway to
+    connect and then retry at once.
+    """
+
+    if control_path is None or control_path.exists():
+        return stop.wait(delay)
+    while not stop.wait(0.25):
+        if control_path.exists():
+            return False
+    return True
 
 
 def run_bridge(
@@ -746,9 +800,10 @@ def run_bridge(
                     file=sys.stderr,
                     flush=True,
                 )
-                if _wait_for_retry(stop, delay):
+                offline = not settings.control_path.exists()
+                if _wait_for_retry(stop, delay, settings.control_path):
                     return 0
-                delay = min(30.0, delay * 2.0)
+                delay = 1.0 if offline else min(30.0, delay * 2.0)
                 continue
 
             forward_registered = True
@@ -775,9 +830,10 @@ def run_bridge(
                 file=sys.stderr,
                 flush=True,
             )
-            if _wait_for_retry(stop, delay):
+            offline = not settings.control_path.exists()
+            if _wait_for_retry(stop, delay, settings.control_path):
                 return 0
-            delay = min(30.0, delay * 2.0)
+            delay = 1.0 if offline else min(30.0, delay * 2.0)
         return 0
     finally:
         if forward_registered:

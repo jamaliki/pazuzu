@@ -11,7 +11,14 @@ from pathlib import Path
 from unittest import mock
 
 from pazuzu import PazuzuClient, SlurmJob, SlurmResources
-from pazuzu.errors import PazuzuError
+from pazuzu.errors import (
+    CommandNotStarted,
+    CommandTimedOut,
+    ConnectionUnavailable,
+    GatewayUnavailable,
+    PazuzuError,
+    UncertainExecution,
+)
 from pazuzu.gateway import GatewayServer, call_gateway, execute_via_gateway
 from pazuzu.ssh import OpenSshSupervisor, SshSettings
 
@@ -262,6 +269,42 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual("connected", connected["connection"])
         self.assertEqual("ran:after-login\n", recovered["stdout"])
+
+    async def test_clients_can_tell_which_failures_sent_nothing(self) -> None:
+        client = PazuzuClient(self.socket_path)
+        await client.run("connect")
+        with self.assertRaises(CommandTimedOut) as running:
+            await client.run("sleep", timeout=0.5)
+        self.assertNotIsInstance(running.exception, CommandNotStarted)
+        self.assertTrue(running.exception.may_have_started)
+
+        self.update_state(fail_next=True)
+        with self.assertRaises(UncertainExecution) as lost:
+            await client.run("mutating-command")
+        self.assertTrue(lost.exception.may_have_started)
+
+        slots = self.server.supervisor.transport.budget.operations()
+        held = [slots.acquire(timeout=0) for _ in range(slots.size)]
+        try:
+            with self.assertRaises(CommandNotStarted) as queued:
+                await client.run("queued", timeout=0.2)
+        finally:
+            for lease in held:
+                lease.release()
+        self.assertFalse(queued.exception.may_have_started)
+
+        with self.assertRaises(PazuzuError) as rejected:
+            await client.run("late", timeout=-1)
+        self.assertFalse(rejected.exception.may_have_started)
+
+        self.update_state(auth_required=True)
+        with self.assertRaises(ConnectionUnavailable) as offline:
+            await client.reconnect(force=True)
+        self.assertFalse(offline.exception.may_have_started)
+
+        with self.assertRaises(GatewayUnavailable) as absent:
+            await PazuzuClient(self.root / "absent.sock").run("whoami")
+        self.assertFalse(absent.exception.may_have_started)
 
     async def test_public_client_encodes_common_run_patterns(self) -> None:
         client = PazuzuClient(self.socket_path)

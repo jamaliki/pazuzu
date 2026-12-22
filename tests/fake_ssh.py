@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -64,24 +65,27 @@ def run_control(control_path: Path, operation: str) -> int:
         if pid is not None and state.get("stalled_check_pid") == pid:
             # A starved machine: the client takes this long just to ask.
             time.sleep(float(state.get("check_seconds", 1.0)))
-        if not control_path.exists() or not process_alive(pid):
-            return 255
-        client = socket.socket(socket.AF_UNIX)
-        try:
-            client.connect(str(control_path))
-        except OSError:
-            return 255
-        finally:
-            client.close()
-        return 0
-    if operation == "exit" and process_alive(pid):
-        os.kill(int(pid), signal.SIGTERM)
+        return 0 if ask_master(control_path, b"check") else 255
+    if operation == "exit":
+        pid = ask_master(control_path, b"exit")
         for _ in range(100):
             if not process_alive(pid):
                 break
             time.sleep(0.01)
-        return 0
+        return 0 if pid else 255
     return 255
+
+
+def ask_master(control_path: Path, operation: bytes) -> int | None:
+    """Reach whichever master listens on this path, as OpenSSH clients do."""
+
+    with socket.socket(socket.AF_UNIX) as client:
+        try:
+            client.connect(str(control_path))
+            client.sendall(operation)
+            return int(client.recv(32))
+        except (OSError, ValueError):
+            return None
 
 
 def run_master(control_path: Path) -> int:
@@ -89,6 +93,11 @@ def run_master(control_path: Path) -> int:
     update_state(
         lambda current: current.update(master_attempts=int(current.get("master_attempts", 0)) + 1)
     )
+    if int(state.get("stalled_starts", 0)) > 0:
+        # A proxy that accepts the connection and never sends a banner.
+        update_state(lambda s: s.update(stalled_starts=int(s["stalled_starts"]) - 1))
+        time.sleep(60)
+        return 255
     if state.get("auth_wait"):
         update_state(lambda current: current.update(auth_wait_pid=os.getpid()))
         print("Waiting on browser...", file=sys.stderr, flush=True)
@@ -127,11 +136,16 @@ def run_master(control_path: Path) -> int:
             connection, _ = listener.accept()
         except TimeoutError:
             continue
-        connection.close()
+        with connection:
+            connection.settimeout(0.5)
+            with contextlib.suppress(OSError):
+                stopped = connection.recv(16) == b"exit" or stopped
+                connection.sendall(str(os.getpid()).encode())
     listener.close()
     control_path.unlink(missing_ok=True)
     def stopped(current: dict[str, Any]) -> None:
-        current["master_pid"] = None
+        if current.get("master_pid") == os.getpid():
+            current["master_pid"] = None
         current.setdefault("events", []).append(["stop", os.getpid()])
 
     update_state(stopped)

@@ -89,7 +89,12 @@ def _parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_SESSIONS,
         help="SSH channels Pazuzu may hold at once: bridges, commands, transfers, and probes",
     )
-    serve.add_argument("--connect-timeout", type=float, default=60.0)
+    serve.add_argument("--connect-timeout", type=float, default=60.0,
+                       help="seconds for the SSH handshake before Pazuzu tries again")
+    serve.add_argument("--signin-timeout", type=float, default=300.0,
+                       help="seconds to wait once the provider asks a person to sign in")
+    serve.add_argument("--standby", action="store_true",
+                       help="keep a second signed-in connection ready to replace a lost one")
     serve.add_argument("--warm-sessions", type=int, choices=(0, 1, 2), default=0,
                        help="prepare single-use Bash channels for commands")
     serve.add_argument("--probe-interval", type=float, default=60.0)
@@ -176,6 +181,9 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--mcp-port", type=int, default=8767)
     install.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
     install.add_argument("--warm-sessions", type=int, choices=(0, 1, 2), default=0)
+    install.add_argument("--connect-timeout", type=float)
+    install.add_argument("--signin-timeout", type=float)
+    install.add_argument("--standby", action="store_true")
     install_bridge_command = service_commands.add_parser(
         "install-bridge", help="install an auto-restarting generic service bridge"
     )
@@ -200,6 +208,8 @@ async def _serve(arguments: argparse.Namespace) -> None:
         control_path=arguments.control_path,
         ssh_binary=arguments.ssh,
         connect_timeout=arguments.connect_timeout,
+        signin_timeout=arguments.signin_timeout,
+        standby=arguments.standby,
         warm_sessions=arguments.warm_sessions,
         probe_interval=arguments.probe_interval,
         probe_timeout=arguments.probe_timeout,
@@ -283,6 +293,9 @@ async def _run(arguments: argparse.Namespace) -> int:
                 mcp_port=arguments.mcp_port if arguments.with_mcp else None,
                 max_sessions=arguments.max_sessions,
                 warm_sessions=arguments.warm_sessions,
+                connect_timeout=arguments.connect_timeout,
+                signin_timeout=arguments.signin_timeout,
+                standby=arguments.standby,
             )
             print(json.dumps({"installed": [str(item) for item in installed]}, indent=2))
             return 0

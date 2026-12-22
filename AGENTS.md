@@ -7,6 +7,8 @@ configuration.
 ## Invariants
 
 - A live ControlMaster process is not proof that it can open a session.
+- The optional standby is a second master that carries no work until it replaces a
+  lost one. It never waits for a person to sign in.
 - Never replay an arbitrary remote command after an uncertain disconnect.
 - Only callers that know an operation is idempotent may request one replay.
 - Each ordinary command gets an independent non-interactive SSH channel; never

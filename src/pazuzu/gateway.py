@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .errors import PazuzuError, ProtocolError
+from .errors import GatewayUnavailable, PazuzuError, ProtocolError, from_gateway
 from .ssh import OpenSshSupervisor
 
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -73,7 +73,7 @@ async def call_gateway(
         )
         reader, writer = await asyncio.wait_for(connection, 5.0)
     except (OSError, TimeoutError) as exc:
-        raise ProtocolError(f"Pazuzu gateway is unavailable at {socket_path}: {exc}") from exc
+        raise GatewayUnavailable(f"Pazuzu gateway is unavailable at {socket_path}: {exc}") from exc
     try:
         writer.write(_encode(request))
         await writer.drain()
@@ -81,6 +81,8 @@ async def call_gateway(
             response = _decode(await reader.readline())
     except TimeoutError as exc:
         raise ProtocolError(f"Pazuzu gateway did not respond within {timeout:g}s") from exc
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        raise ProtocolError(f"Pazuzu gateway closed the connection: {exc}") from exc
     finally:
         writer.close()
         with contextlib.suppress(OSError):
@@ -91,7 +93,11 @@ async def call_gateway(
         return response["result"]
     error = response.get("error")
     if response.get("ok") is False and isinstance(error, dict):
-        raise PazuzuError(str(error.get("message") or "gateway operation failed"))
+        raise from_gateway(
+            error.get("type"),
+            str(error.get("message") or "gateway operation failed"),
+            error.get("may_have_started"),
+        )
     raise ProtocolError("gateway returned an invalid response envelope")
 
 
@@ -239,7 +245,15 @@ class GatewayServer:
                 "v": 1,
                 "id": request_id,
                 "ok": False,
-                "error": {"type": type(exc).__name__, "message": str(exc)},
+                "error": {
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                    # These built-in errors reject a request before it runs.
+                    "may_have_started": getattr(
+                        exc, "may_have_started",
+                        not isinstance(exc, (KeyError, TypeError, ValueError)),
+                    ),
+                },
             }
         if response is not None:
             try:

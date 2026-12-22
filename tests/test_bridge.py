@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -8,6 +11,7 @@ from pazuzu import launchd
 from pazuzu.cli import _parser
 from pazuzu.transport import (
     SshSettings,
+    _wait_for_retry,
     bridge_control_argv,
     bridge_session_argv,
     run_bridge,
@@ -209,6 +213,20 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(
             ["--", "/remote/bin/server", "--port", "18766"], arguments[-4:]
         )
+
+    def test_a_bridge_retries_as_soon_as_the_gateway_reconnects(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            control = Path(root) / "ssh.ctl"
+            timer = threading.Timer(0.3, control.touch)
+            timer.start()
+            started = time.monotonic()
+            self.assertFalse(_wait_for_retry(threading.Event(), 30.0, control))
+            self.assertLess(time.monotonic() - started, 5)
+            timer.join()
+            control.unlink()
+            stop = threading.Event()
+            stop.set()
+            self.assertTrue(_wait_for_retry(stop, 30.0, control))
 
     def test_bridge_names_are_safe_launchd_suffixes(self) -> None:
         with self.assertRaisesRegex(ValueError, "lowercase"):

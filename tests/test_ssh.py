@@ -929,7 +929,8 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         for name, argv in clients.items():
             with self.subTest(client=name):
                 self.assertFalse(any(item.startswith("ConnectTimeout") for item in argv))
-        self.assertIn("ConnectTimeout=60", transport._master_argv())
+        # Long enough for a sign-in. Pazuzu itself ends a stalled handshake.
+        self.assertIn("ConnectTimeout=305", transport._master_argv())
 
     def test_gateway_clients_of_the_master_skip_the_user_configuration(self) -> None:
         settings = SshSettings(host="test-host", control_path=self.root / "ssh.ctl")
@@ -1173,6 +1174,167 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1, self.read_state()["master_attempts"])
         finally:
             await supervisor.close()
+
+    async def test_a_stalled_handshake_is_abandoned_and_tried_again(self) -> None:
+        self.update_state(stalled_starts=1)
+        supervisor = self.supervisor(
+            connect_timeout=0.4, signin_timeout=60.0, connection_attempts=2
+        )
+        try:
+            async with asyncio.timeout(8):
+                result = await supervisor.execute("whoami")
+        finally:
+            await supervisor.close()
+        self.assertEqual("ran:whoami\n", result.stdout)
+        self.assertEqual(2, self.read_state()["master_attempts"])
+
+    async def test_sign_in_has_its_own_longer_limit(self) -> None:
+        self.update_state(auth_wait=True)
+        supervisor = self.supervisor(connect_timeout=0.2, signin_timeout=1.5)
+        started = asyncio.get_running_loop().time()
+        try:
+            with self.assertRaisesRegex(ConnectionUnavailable, "Waiting on browser"):
+                await supervisor.execute("whoami", timeout=10)
+            self.assertGreater(asyncio.get_running_loop().time() - started, 1.4)
+            self.assertEqual("authentication_required", (await supervisor.health())["connection"])
+        finally:
+            await supervisor.close()
+
+    async def test_sleep_during_a_handshake_starts_another_at_once(self) -> None:
+        self.update_state(stalled_starts=1)
+        supervisor = self.supervisor(connect_timeout=60.0, connection_attempts=2)
+        with mock.patch(
+            "pazuzu.transport.SleepClock.slept", side_effect=[0.0, 3600.0, *[0.0] * 1000]
+        ):
+            try:
+                async with asyncio.timeout(10):
+                    await supervisor.execute("whoami")
+            finally:
+                await supervisor.close()
+        self.assertEqual(2, self.read_state()["master_attempts"])
+
+    async def test_waking_replaces_a_connection_that_does_not_answer(self) -> None:
+        supervisor = self.supervisor(probe_timeout=30.0)
+        await supervisor.start()
+        try:
+            await supervisor.execute("whoami")
+            self.gateway_log()
+            self.update_state(slow_probes=1, slow_seconds=20.0)
+            with (
+                mock.patch("pazuzu.supervisor.WAKE_PROBE_SECONDS", 0.3),
+                mock.patch.object(
+                    supervisor._network, "change",
+                    side_effect=["machine slept for 60s", *[None] * 1000],
+                ),
+            ):
+                async with asyncio.timeout(8):
+                    while supervisor._generation == 1:
+                        await asyncio.sleep(0.05)
+                    self.assertEqual("ran:again\n", (await supervisor.execute("again")).stdout)
+        finally:
+            await supervisor.close()
+        (_, event, fields), = self.gateway_log()
+        self.assertEqual("master_replaced", event)
+        self.assertIn("machine slept for 60s", fields["reason"])
+
+    async def test_waking_keeps_a_connection_that_still_answers(self) -> None:
+        supervisor = self.supervisor()
+        await supervisor.start()
+        try:
+            await supervisor.execute("whoami")
+            with mock.patch.object(
+                supervisor._network, "change",
+                side_effect=["machine slept for 6s", *[None] * 1000],
+            ):
+                await asyncio.sleep(1.5)
+            self.assertEqual(1, supervisor._generation)
+        finally:
+            await supervisor.close()
+        self.assertEqual(1, self.read_state()["master_starts"])
+
+    async def test_a_returning_network_ends_the_backoff(self) -> None:
+        self.update_state(offline=True)
+        supervisor = self.supervisor()
+        await supervisor.start()
+        try:
+            with self.assertRaises(ConnectionUnavailable):
+                await supervisor.execute("whoami")
+            supervisor._next_attempt += 300
+            self.update_state(offline=False)
+            with mock.patch.object(
+                supervisor._network, "change",
+                side_effect=["network address changed", *[None] * 1000],
+            ):
+                async with asyncio.timeout(8):
+                    while (await supervisor.health())["connection"] != "connected":
+                        await asyncio.sleep(0.05)
+        finally:
+            await supervisor.close()
+
+    async def test_a_standby_replaces_a_lost_master_without_signing_in_again(self) -> None:
+        with mock.patch("pazuzu.standby.CHECK_SECONDS", 0.05):
+            supervisor = self.supervisor(standby=True)
+            await supervisor.start()
+            try:
+                await supervisor.execute("whoami")
+                primary = supervisor.transport._master.pid
+                await self.wait_for_standby(supervisor)
+                spare = supervisor._standby._spare._master.pid
+                self.assertNotEqual(primary, spare)
+                self.gateway_log()
+                supervisor._standby._wanted = lambda: False
+                self.update_state(auth_required=True)
+                os.kill(primary, signal.SIGKILL)
+                supervisor.transport._master.wait()
+                self.assertEqual("ran:again\n", (await supervisor.execute("again")).stdout)
+                self.assertEqual(spare, supervisor.transport._master.pid)
+                self.assertEqual(2, self.read_state()["master_starts"])
+                self.assertEqual("standby_used", self.gateway_log()[0][1])
+                self.assertEqual("missing", (await supervisor.health())["standby"])
+            finally:
+                await supervisor.close()
+        self.assertEqual([], [p.name for p in self.root.glob("ssh.ctl.s[0-9]*") if p.suffix != ".log"])
+
+    async def test_a_dead_standby_falls_back_to_a_new_sign_in(self) -> None:
+        with mock.patch("pazuzu.standby.CHECK_SECONDS", 0.05):
+            supervisor = self.supervisor(standby=True)
+            await supervisor.start()
+            try:
+                await supervisor.execute("whoami")
+                await self.wait_for_standby(supervisor)
+                supervisor._standby._wanted = lambda: False
+                for process in (supervisor._standby._spare._master, supervisor.transport._master):
+                    process.kill()
+                    process.wait()
+                self.assertEqual("ran:again\n", (await supervisor.execute("again")).stdout)
+                self.assertEqual(3, self.read_state()["master_starts"])
+            finally:
+                await supervisor.close()
+
+    async def test_a_new_gateway_stops_the_standby_of_a_crashed_one(self) -> None:
+        with mock.patch("pazuzu.standby.CHECK_SECONDS", 0.05):
+            crashed = self.supervisor(standby=True)
+            await crashed.start()
+            await crashed.execute("whoami")
+            await self.wait_for_standby(crashed)
+            left_over = crashed._standby._spare._master
+            for task in (crashed._standby._task, crashed._maintainer):
+                task.cancel()
+            successor = self.supervisor(standby=True)
+            await successor.start()
+            try:
+                async with asyncio.timeout(8):
+                    while left_over.poll() is None:
+                        await asyncio.sleep(0.05)
+                self.assertEqual(crashed._generation, 1)
+                self.assertEqual("ran:again\n", (await successor.execute("again")).stdout)
+            finally:
+                await successor.close()
+
+    async def wait_for_standby(self, supervisor: OpenSshSupervisor) -> None:
+        async with asyncio.timeout(8):
+            while (await supervisor.health())["standby"] != "ready":
+                await asyncio.sleep(0.02)
 
     async def test_background_maintenance_waits_for_manual_reauthentication(self) -> None:
         self.update_state(auth_required=True)

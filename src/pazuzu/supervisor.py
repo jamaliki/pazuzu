@@ -11,11 +11,25 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from .errors import CommandTimedOut, ConnectionUnavailable, PazuzuError, UncertainExecution
+from .errors import (
+    CommandNotStarted,
+    CommandTimedOut,
+    ConnectionUnavailable,
+    PazuzuError,
+    UncertainExecution,
+)
 from .lease import SessionLeasePool
 from .process import ProcessResult
+from .standby import Standby
 from .transfer import copy_argv, rsync_argv, run_transfer
-from .transport import OpenSshTransport, SshAttachment, SshSettings, _untrusted_line
+from .transport import (
+    SIGN_IN_MARKERS,
+    OpenSshTransport,
+    SshAttachment,
+    SshSettings,
+    _untrusted_line,
+)
+from .wake import NetworkWatch
 from .warm import WarmPool
 
 AUTH_MARKERS = (
@@ -25,9 +39,11 @@ AUTH_MARKERS = (
     "login required",
     "not logged in",
     "permission denied",
-    "waiting on browser",
-    "waiting on existing login process",
+    *SIGN_IN_MARKERS,
 )
+# After a sleep or a change of network the old connection is probably dead, so
+# a probe gets less time than on a host that is only busy.
+WAKE_PROBE_SECONDS = 10.0
 
 
 def _now() -> str:
@@ -105,7 +121,7 @@ class _SessionSlots:
                     self.warm.yield_capacity()
                     lease = await self._pool.acquire_async()
         except TimeoutError as exc:
-            raise CommandTimedOut(
+            raise CommandNotStarted(
                 f"no SSH session became free within {timeout:g}s; "
                 f"{self.active} gateway operations hold the session budget"
             ) from exc
@@ -140,6 +156,9 @@ class OpenSshSupervisor:
         self._master_start: asyncio.Task[None] | None = None
         self._warm = WarmPool(self.transport)
         self._slots = _SessionSlots(self.transport.budget.operations(), self._warm)
+        self._standby = Standby(settings, lambda: self._state == "connected")
+        self._network = NetworkWatch()
+        self._network_change: str | None = None
         self._probe_flight: tuple[int, asyncio.Task[str]] | None = None
         # Counts every attempt to adopt or replace a master, including failed
         # ones, so a check can tell that another caller already acted.
@@ -176,6 +195,7 @@ class OpenSshSupervisor:
             # Bridges divide the session budget the way this gateway does.
             self.transport.budget.publish()
             self._maintainer = asyncio.create_task(self._maintain(), name="pazuzu-ssh")
+            self._standby.start()
 
     async def close(self) -> None:
         """Stop maintenance and the owned master."""
@@ -210,7 +230,16 @@ class OpenSshSupervisor:
             raise ValueError("remote command must be a non-empty string without NUL bytes")
         if timeout <= 0:
             raise ValueError("command timeout must be positive")
-        result, generation = await self._run_session(command, stdin, timeout)
+        generation = self._generation
+        try:
+            result, generation = await self._run_session(command, stdin, timeout)
+        except UncertainExecution:
+            # A prepared channel died before the remote shell confirmed the
+            # command. The next command should not find the same dead connection.
+            await self._safe_repair_after_command(generation)
+            if not retry_safe:
+                raise
+            return await self._replay_once(command, stdin, timeout)
         if result.exit_code != 255:
             return self._command_result(result, generation)
         if not await self._safe_repair_after_command(generation):
@@ -323,6 +352,7 @@ class OpenSshSupervisor:
             "warm_ready": len(self._warm.ready),
             "warm_hits": self._warm.hits,
             "warm_failures": self._warm.failures,
+            "standby": self._standby.state,
         }
 
     def _attachment(self, generation: int) -> SshAttachment:
@@ -349,17 +379,17 @@ class OpenSshSupervisor:
                 async with asyncio.timeout_at(deadline):
                     generation = await self._ensure_connected()
             except TimeoutError as exc:
-                raise CommandTimedOut(expired) from exc
+                raise CommandNotStarted(expired) from exc
             remaining = deadline - loop.time()
             if remaining < 0.1:
-                raise CommandTimedOut(expired)
+                raise CommandNotStarted(expired)
             yield generation, remaining
 
     async def _run_session(
-        self, command: str, stdin: bytes, timeout: float
+        self, command: str, stdin: bytes, timeout: float, *, prepared: bool = True
     ) -> tuple[ProcessResult, int]:
         if (
-            self._warm.ready and self._state == "connected" and not self._probe_failures
+            prepared and self._warm.ready and self._state == "connected" and not self._probe_failures
             and not self._slots.waiting and not self.transport.master_exited()
         ):
             channel = self._warm.take()
@@ -403,9 +433,13 @@ class OpenSshSupervisor:
                 # A manual reconnect already acted, or the gateway is closing;
                 # reschedule from the new state instead of repeating its work.
                 continue
+            change, self._network_change = self._network_change, None
             try:
                 if self._state == "connected" and not self.transport.master_exited():
-                    await self._repair_if_broken(self._generation)
+                    if change is not None and not self._transfers:
+                        await self._recheck(change)
+                    else:
+                        await self._repair_if_broken(self._generation)
                 else:
                     await self._connect(force=False)
             except PazuzuError:
@@ -424,6 +458,7 @@ class OpenSshSupervisor:
                 pending.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending
+        await self._standby.close()
         await self._warm.clear()
 
     async def _wait_for_wake(self, timeout: float) -> bool:
@@ -432,10 +467,15 @@ class OpenSshSupervisor:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            if self._state == "connected":
-                if self.transport.master_exited():
-                    return False
-                remaining = min(remaining, 1.0)
+            self._network_change = self._network.change()
+            if self._network_change is not None:
+                if self._state == "offline":
+                    # The backoff was for the network this machine has left.
+                    self._next_attempt = 0.0
+                return False
+            if self._state == "connected" and self.transport.master_exited():
+                return False
+            remaining = min(remaining, 1.0)
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(remaining):
                     await self._wake.wait()
@@ -486,6 +526,28 @@ class OpenSshSupervisor:
                 reason = "no master to adopt"
             await self._replace_master(reason)
 
+    async def _recheck(self, change: str) -> None:
+        """Probe at once instead of waiting up to a minute for keepalives to fail."""
+
+        generation, epoch = self._generation, self._repair_epoch
+        probe, _ = await asyncio.gather(
+            self.transport.probe(WAKE_PROBE_SECONDS), self._standby.recheck()
+        )
+        if probe.outcome == "ok":
+            self._last_success_at = _now()
+        if probe.outcome in {"ok", "busy"}:
+            return
+        async with self._repair_lock:
+            if (
+                epoch == self._repair_epoch
+                and generation == self._generation
+                and self._state == "connected"
+                and not self._transfers
+            ):
+                await self._replace_master(
+                    f"{change}, and no session opened within {WAKE_PROBE_SECONDS:g}s"
+                )
+
     async def _replace_master(self, reason: str) -> None:
         """Wait for one gateway-owned attempt, even if a client disconnects."""
 
@@ -505,6 +567,15 @@ class OpenSshSupervisor:
         old_generation, started = self._generation, time.monotonic()
         await self._warm.clear()
         await self.transport.stop_master()
+        if await self._use_standby():
+            _log(
+                "standby_used",
+                generation=self._generation,
+                old_generation=old_generation,
+                seconds=round(time.monotonic() - started, 3),
+                reason=reason,
+            )
+            return
         errors: list[str] = []
         for attempt in range(self.settings.connection_attempts):
             try:
@@ -540,6 +611,19 @@ class OpenSshSupervisor:
             error=_untrusted_line(detail),
         )
         raise ConnectionUnavailable(self._unavailable_message())
+
+    async def _use_standby(self) -> bool:
+        spare = await self._standby.take()
+        if spare is None:
+            return False
+        try:
+            self.transport.take_over(spare)
+        except (OSError, ConnectionUnavailable):
+            await spare.stop_master()
+            return False
+        self._generation += 1
+        self._record_connected()
+        return True
 
     async def _safe_repair_after_command(self, generation: int) -> bool:
         """Whether a command's exit 255 came from the connection rather than the command."""
@@ -671,7 +755,8 @@ class OpenSshSupervisor:
         return probe.outcome
 
     async def _replay_once(self, command: str, stdin: bytes, timeout: float) -> CommandResult:
-        replay, generation = await self._run_session(command, stdin, timeout)
+        # Prepared channels may share the fault that made this replay necessary.
+        replay, generation = await self._run_session(command, stdin, timeout, prepared=False)
         if replay.exit_code == 255 and await self._check(generation) != "healthy":
             raise ConnectionUnavailable(
                 "the idempotent command lost its connection again after one replay"
